@@ -29,8 +29,9 @@ Fitur (dock panel + menu + toolbar):
                           persen dihitung, dan simbologi kelas lereng
                           paletted hijau-kuning-merah dipasang otomatis.
 8. Analisis DAS         : watershed dari DEM (butuh GRASS); ada
-                          peringatan ukuran raster, clip canvas +
-                          resample (default 30 m), dialog progres
+                          peringatan ukuran raster, clip ke extent
+                          canvas atau layer vektor pilihan (mis. WIUP)
+                          + resample (default 30 m), dialog progres
                           yang bisa dibatalkan.
 9. Sayatan A-A'         : penampang korelasi bor berwarna menyambung
                           antar bor + kolom log bor + legenda litologi.
@@ -57,6 +58,7 @@ from PyQt5.QtGui import (
     QColor,
     QDesktopServices,
     QFont,
+    QFontMetricsF,
     QIcon,
     QImage,
     QPainter,
@@ -110,6 +112,11 @@ try:
     from qgis.core import QgsLayoutItemMapOverview
 except ImportError:
     QgsLayoutItemMapOverview = None
+
+try:
+    from qgis.core import QgsLegendStyle
+except ImportError:  # enum gaya legenda beda di QGIS lama
+    QgsLegendStyle = None
 
 try:
     from qgis.core import QgsFillSymbol, QgsLayoutItemPicture
@@ -524,35 +531,80 @@ class IanTools:
             key=lambda k: abs(math.log10(k / nilai)),
         ))
 
-    def _tambah_legenda(self, layout, item_peta, x, y, lebar, tinggi,
-                        judul="Legenda", bingkai=True, serif=False):
-        """Legenda otomatis dari layer tree project, terhubung ke peta.
+    @staticmethod
+    def _hitung_baris_legenda():
+        """Perkiraan baris legenda dari layer tercentang + kelasnya.
 
-        Item benar-benar ditambahkan ke layout, model auto-update
-        dinyalakan dan legenda di-refresh agar isinya tidak kosong.
+        Layer satu simbol = 1 baris; layer berkelas = judul layer +
+        satu baris per kelas. Dipakai memilih ukuran font legenda
+        sebelum item dibuat, agar tidak meluber ke insert peta.
+        """
+        project = QgsProject.instance()
+        baris = 0
+        try:
+            node_layers = project.layerTreeRoot().findLayers()
+        except Exception:
+            node_layers = []
+        layers = []
+        for node in node_layers:
+            try:
+                if not node.itemVisibilityChecked():
+                    continue
+                layer = node.layer()
+            except Exception:
+                layer = None
+            if layer is not None:
+                layers.append(layer)
+        if not layers:
+            layers = list(project.mapLayers().values())
+        for layer in layers:
+            jumlah_kelas = 1
+            try:
+                renderer = layer.renderer()
+            except Exception:
+                renderer = None
+            if renderer is not None:
+                for nama_metode in ("legendSymbolItems",
+                                    "legendSymbologyItems",
+                                    "classes"):
+                    metode = getattr(renderer, nama_metode, None)
+                    if metode is None:
+                        continue
+                    try:
+                        hasil = metode()
+                        if hasil:
+                            jumlah_kelas = max(1, len(hasil))
+                            break
+                    except Exception:
+                        pass
+            baris += jumlah_kelas + (1 if jumlah_kelas > 1 else 0)
+        return max(1, baris)
+
+    def _tambah_legenda(self, layout, item_peta, x, y, lebar, tinggi,
+                        judul="Legenda", bingkai=True, serif=False,
+                        kolom=1, ukuran_font=None):
+        """Legenda otomatis satu kolom, tinggi mengikuti isi.
+
+        `tinggi` adalah tinggi maksimum yang boleh dipakai. Font dan
+        simbol dikecilkan bertahap bila isi terukur (adjustBoxSize)
+        melewati maksimum itu, jadi legenda tidak meluber menimpa
+        item di bawahnya. Tinggi akhir dibaca pemanggil dari
+        legenda.sizeWithUnits().height().
         """
         legenda = QgsLayoutItemLegend(layout)
         legenda.setTitle(judul)
         legenda.setLinkedMap(item_peta)
         legenda.setFrameEnabled(bingkai)
         if not bingkai:
-            try:
-                legenda.setBackgroundEnabled(False)
-            except Exception:
-                pass
-        if serif:
-            # Font serif seperti template peta formal; API style font
-            # legenda beda antar versi, jadi semua defensif.
-            for nama_gaya in ("Title", "Group", "Subgroup",
-                              "SymbolLabel"):
-                gaya = getattr(QgsLayoutItemLegend, nama_gaya, None)
-                if gaya is None:
-                    continue
-                try:
-                    font = QFont("Times New Roman", 10)
-                    legenda.setStyleFont(gaya, font)
-                except Exception:
-                    pass
+            self._panggil_aman(legenda, "setBackgroundEnabled", False)
+        # Satu kolom selalu: dua kolom membuat kelas Van Zuidam +
+        # kontur meluber keluar panel kanan (screenshot Arsan).
+        self._panggil_aman(legenda, "setColumnCount", max(1, kolom))
+        self._panggil_aman(legenda, "setEqualColumnWidth", False)
+        self._panggil_aman(legenda, "setSplitLayer", False)
+        self._panggil_aman(legenda, "setResizeToContents", True)
+        self._panggil_aman(legenda, "setBoxSpace", 1.0)
+        self._panggil_aman(legenda, "setColumnSpace", 2.0)
         try:
             legenda.setAutoUpdateModel(True)
         except Exception:
@@ -561,24 +613,77 @@ class IanTools:
             legenda.setLegendFilterByMapEnabled(False)
         except Exception:
             pass
+
+        if ukuran_font is None:
+            baris = self._hitung_baris_legenda()
+            if judul:
+                baris += 1
+            # Tinggi baris kira-kira 0,45 mm per pt font + spasi.
+            ukuran_font = (tinggi / max(1, baris) - 1.0) / 0.45
+            ukuran_font = max(6.5, min(10.0, ukuran_font))
+
+        def terapkan_font(ukuran):
+            if serif:
+                for nama_gaya in ("Title", "Group", "Subgroup",
+                                  "SymbolLabel"):
+                    gaya = None
+                    for kelas in (QgsLegendStyle,
+                                  QgsLayoutItemLegend):
+                        if kelas is None:
+                            continue
+                        gaya = getattr(kelas, nama_gaya, None)
+                        if gaya is None:
+                            gaya_enum = getattr(kelas, "Style", None)
+                            if gaya_enum is not None:
+                                gaya = getattr(
+                                    gaya_enum, nama_gaya, None)
+                        if gaya is not None:
+                            break
+                    if gaya is None:
+                        continue
+                    font = QFont("Times New Roman")
+                    font.setPointSizeF(ukuran)
+                    self._panggil_aman(
+                        legenda, "setStyleFont", gaya, font)
+            self._panggil_aman(
+                legenda, "setSymbolHeight", max(2.4, ukuran * 0.36))
+            self._panggil_aman(legenda, "setSymbolWidth", 6.0)
+            self._panggil_aman(
+                legenda, "setMaxSymbolSize", max(3.0, ukuran * 0.42))
+            self._panggil_aman(legenda, "setLineSpacing", 0.8)
+
         layout.addLayoutItem(legenda)
         legenda.attemptMove(
             QgsLayoutPoint(x, y, QgsUnitTypes.LayoutMillimeters))
         legenda.attemptResize(
             QgsLayoutSize(lebar, tinggi, QgsUnitTypes.LayoutMillimeters))
-        # Refresh isi sesudah item masuk layout, lalu kunci lagi
-        # ukurannya agar tidak melebar menimpa item lain.
-        for nama_metode in ("updateLegend", "adjustBoxSize"):
-            metode = getattr(legenda, nama_metode, None)
-            if metode is not None:
-                try:
-                    metode()
-                except Exception:
-                    pass
+
+        # Ukur isi sebenarnya; kecilkan font sampai muat maksimum.
+        tinggi_isi = tinggi
+        ukuran = ukuran_font
+        while True:
+            terapkan_font(ukuran)
+            for nama_metode in ("updateLegend", "adjustBoxSize"):
+                metode = getattr(legenda, nama_metode, None)
+                if metode is not None:
+                    try:
+                        metode()
+                    except Exception:
+                        pass
+            try:
+                tinggi_isi = legenda.sizeWithUnits().height()
+            except Exception:
+                tinggi_isi = tinggi
+            if tinggi_isi <= tinggi or ukuran <= 6.5:
+                break
+            ukuran = max(6.5, ukuran - 0.5)
+
+        tinggi_akhir = max(6.0, min(tinggi, tinggi_isi))
         legenda.attemptMove(
             QgsLayoutPoint(x, y, QgsUnitTypes.LayoutMillimeters))
         legenda.attemptResize(
-            QgsLayoutSize(lebar, tinggi, QgsUnitTypes.LayoutMillimeters))
+            QgsLayoutSize(
+                lebar, tinggi_akhir, QgsUnitTypes.LayoutMillimeters))
         return legenda
 
     def _tambah_inset(self, layout, item_peta, extent, x, y, lebar, tinggi,
@@ -631,15 +736,20 @@ class IanTools:
                 lebar_derajat = extent_inset.width()
                 if lebar_derajat > 360:  # extent meter, kira-kira derajat
                     lebar_derajat = lebar_derajat / 111320.0
-                interval = self._interval_derajat_bagus(
-                    lebar_derajat / 6.0)
+                # Interval jarang: maksimal kira-kira 3 garis melintasi
+                # insert, label tidak bertumpuk di tepi sempit.
+                interval = self._interval_derajat_minimum(
+                    lebar_derajat / 3.0)
                 grid = QgsLayoutItemMapGrid("Grid insert", inset)
                 grid.setEnabled(True)
                 grid.setCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
                 grid.setIntervalX(interval)
                 grid.setIntervalY(interval)
                 grid.setAnnotationEnabled(True)
-                grid.setAnnotationPrecision(1)
+                grid.setAnnotationPrecision(
+                    0 if interval >= 1 else 1 if interval >= 0.1 else 2)
+                self._panggil_aman(
+                    grid, "setAnnotationFrameDistance", 1.0)
                 fmt = self._enum_grid(
                     "DecimalWithSuffix", "Decimal")
                 if fmt is not None:
@@ -647,7 +757,8 @@ class IanTools:
                 gaya = self._enum_grid("FrameAnnotationsOnly")
                 if gaya is not None:
                     self._panggil_aman(grid, "setStyle", gaya)
-                font = QFont("Times New Roman", 6)
+                font = QFont("Times New Roman")
+                font.setPointSizeF(5.5)
                 self._panggil_aman(grid, "setAnnotationFont", font)
                 inset.grids().addGrid(grid)
             except Exception:
@@ -842,6 +953,19 @@ class IanTools:
         )
 
     @staticmethod
+    def _interval_derajat_minimum(target_derajat):
+        """Interval grid geografis bulat terkecil yang >= target.
+
+        Dipakai grid insert: interval tidak boleh lebih rapat dari
+        target, supaya jumlah label tepi tetap sedikit.
+        """
+        kandidat = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0)
+        for nilai in kandidat:
+            if nilai >= target_derajat:
+                return nilai
+        return kandidat[-1]
+
+    @staticmethod
     def _interval_dms_bagus(target_detik):
         """Interval grid DMS bulat (detik busur) terdekat target.
 
@@ -883,6 +1007,9 @@ class IanTools:
         if rata_tengah:
             item.setHAlign(Qt.AlignCenter)
         self._panggil_aman(item, "setVAlign", Qt.AlignTop)
+        # Teks panjang membungkus di dalam lebar kotak, bukan
+        # meluber keluar panel.
+        self._panggil_aman(item, "setWordWrap", True)
         layout.addLayoutItem(item)
         if lebar:
             item.attemptResize(
@@ -905,6 +1032,49 @@ class IanTools:
         )
         return item
 
+    @staticmethod
+    def _jumlah_baris_bungkus(teks, lebar_mm, ukuran_pt, serif=True):
+        """Jumlah baris visual teks sesudah dibungkus selebar kotak.
+
+        Diukur dengan QFontMetricsF (lebar kotak mm -> pt), kata per
+        kata; kata tunggal yang lebih panjang dari kotak dihitung
+        beberapa baris. Dipakai agar kotak judul cukup tinggi dan
+        baris judul panjang tidak bertumpuk baris berikutnya.
+        """
+        font = QFont("Times New Roman" if serif else "Sans Serif")
+        font.setPointSizeF(ukuran_pt)
+        metrik = QFontMetricsF(font)
+        lebar_pt = max(10.0, lebar_mm / 0.3528)
+        total = 0
+        for baris in teks.splitlines() or [""]:
+            kata = baris.split()
+            if not kata:
+                total += 1
+                continue
+            baris_ini = 1
+            lebar_ini = 0.0
+            lebar_spasi = metrik.horizontalAdvance(" ")
+            for satu in kata:
+                lebar_kata = metrik.horizontalAdvance(satu)
+                if lebar_kata > lebar_pt:
+                    # Kata sangat panjang: pecah per lebar kotak.
+                    pecahan = int(math.ceil(lebar_kata / lebar_pt))
+                    if lebar_ini > 0:
+                        baris_ini += 1
+                        lebar_ini = 0.0
+                    baris_ini += pecahan - 1
+                    lebar_ini = lebar_kata - (pecahan - 1) * lebar_pt
+                    continue
+                tambahan = lebar_kata if lebar_ini == 0 else (
+                    lebar_spasi + lebar_kata)
+                if lebar_ini + tambahan > lebar_pt:
+                    baris_ini += 1
+                    lebar_ini = lebar_kata
+                else:
+                    lebar_ini += tambahan
+            total += baris_ini
+        return max(1, total)
+
     def _kotak_panel(self, layout, x, y, lebar, tinggi, teks="",
                      ukuran=8):
         """Kotak berbingkai (panel/placeholder logo) dari label."""
@@ -924,25 +1094,32 @@ class IanTools:
         return item
 
     def _tambah_panah_utara(self, layout, x, y, lebar, tinggi):
-        """Panah utara: SVG bawaan QGIS bila ketemu, teks bila tidak."""
+        """Panah utara dari SVG tertanam di plugin (icons/).
+
+        Tidak lagi bergantung SVG bawaan instalasi QGIS dan tidak
+        jatuh ke teks N/W/E/S: berkas panah_utara.svg ikut di dalam
+        ZIP plugin. Teks hanya darurat bila item gambar tidak ada.
+        """
         if QgsLayoutItemPicture is not None:
+            kandidat = [
+                os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "icons", "panah_utara.svg"),
+            ]
             try:
                 akar = os.path.join(
                     QgsApplication.pkgDataPath(), "svg", "north_arrows")
-                berkas = []
                 if os.path.isdir(akar):
-                    berkas = sorted(
+                    kandidat.extend(sorted(
                         os.path.join(akar, nama)
                         for nama in os.listdir(akar)
                         if nama.lower().endswith((".svg", ".png"))
-                    )
-                if berkas:
-                    # Utamakan varian sederhana bila ada namanya
-                    pilihan = berkas[0]
-                    for kandidat in berkas:
-                        if "04" in os.path.basename(kandidat):
-                            pilihan = kandidat
-                            break
+                    ))
+            except Exception:
+                pass
+            for pilihan in kandidat:
+                if not os.path.isfile(pilihan):
+                    continue
+                try:
                     gambar = QgsLayoutItemPicture(layout)
                     gambar.setPicturePath(pilihan)
                     layout.addLayoutItem(gambar)
@@ -951,10 +1128,10 @@ class IanTools:
                     gambar.attemptResize(QgsLayoutSize(
                         lebar, tinggi, QgsUnitTypes.LayoutMillimeters))
                     return True
-            except Exception:
-                pass
+                except Exception:
+                    continue
         self._label_layout(
-            layout, "N\n^\nW  +  E\nv\nS", x, y, ukuran=9,
+            layout, "N\n^", x, y, ukuran=11,
             lebar=lebar, rata_tengah=True, serif=True, tinggi=tinggi,
         )
         return False
@@ -1139,10 +1316,37 @@ class IanTools:
         else:
             footer = footer.strip()
 
-        # --- Extent peta utama: canvas, fallback gabungan layer ---
-        extent = canvas.extent() if canvas is not None else QgsRectangle()
+        # --- Extent peta utama: layer aktif + buffer 10% ---
+        # Bukan extent canvas: canvas yang sedang zoom-out (mis.
+        # basemap satelit luas) membuat area layer kecil tenggelam
+        # di tengah peta. Fallback canvas, lalu gabungan layer,
+        # hanya bila layer aktif tidak ada/extent-nya kosong.
+        extent = QgsRectangle()
+        sumber_extent = "canvas"
+        if layer_aktif is not None:
+            try:
+                ext_aktif = layer_aktif.extent()
+            except Exception:
+                ext_aktif = None
+            if ext_aktif is not None and not ext_aktif.isEmpty():
+                extent = QgsRectangle(ext_aktif)
+                sumber_extent = "layer aktif '{}'".format(
+                    layer_aktif.name())
+                try:
+                    if (crs_peta is not None and crs_peta.isValid()
+                            and layer_aktif.crs() != crs_peta):
+                        transform = QgsCoordinateTransform(
+                            layer_aktif.crs(), crs_peta, project)
+                        extent = transform.transformBoundingBox(extent)
+                except Exception:
+                    extent = QgsRectangle()
+        if extent.isEmpty() or extent.width() <= 0:
+            extent = (canvas.extent() if canvas is not None
+                      else QgsRectangle())
+            sumber_extent = "canvas"
         if extent.isEmpty() or extent.width() <= 0:
             extent = QgsRectangle()
+            sumber_extent = "gabungan layer"
             for layer in layers:
                 ext_layer = layer.extent()
                 if ext_layer is None or ext_layer.isEmpty():
@@ -1163,6 +1367,17 @@ class IanTools:
                 "Cek CRS dan data layer-nya dulu."
             )
             return
+        # Buffer 10%: extent diperluas 5% lebar/tinggi ke tiap sisi
+        # (total lebar dan tinggi naik 10%) agar tepi layer tidak
+        # menempel frame peta.
+        buffer_x = extent.width() * 0.05
+        buffer_y = extent.height() * 0.05
+        extent = QgsRectangle(
+            extent.xMinimum() - buffer_x,
+            extent.yMinimum() - buffer_y,
+            extent.xMaximum() + buffer_x,
+            extent.yMaximum() + buffer_y,
+        )
 
         # --- Zona UTM: dari CRS peta bila UTM, else centroid ---
         zona_teks = None
@@ -1291,26 +1506,50 @@ class IanTools:
         catatan_grid = self._tambah_grid_ganda(
             item_peta, crs_utm, interval_m, interval_detik)
 
-        # --- Panel kanan: judul multi-baris ---
+        # --- Panel kanan: judul multi-baris, kotak mengikuti isi ---
+        # Judul panjang (mis. nama layer Van Zuidam + DEM) membungkus
+        # beberapa baris visual; font dikecilkan dan kotak ditinggikan
+        # sesuai jumlah baris bungkus agar tidak bertumpuk baris
+        # berikutnya seperti screenshot Arsan.
         baris_judul = [b for b in judul.splitlines() if b.strip()]
         y = 13.0
+        ukuran_utama = 16.0
+        while ukuran_utama > 11.0:
+            baris_visual = self._jumlah_baris_bungkus(
+                baris_judul[0], isi_lebar, ukuran_utama)
+            if baris_visual <= 2:
+                break
+            ukuran_utama -= 1.0
+        baris_visual = self._jumlah_baris_bungkus(
+            baris_judul[0], isi_lebar, ukuran_utama)
+        tinggi_utama = baris_visual * ukuran_utama * 0.42 + 1.5
         self._label_layout(
-            layout, baris_judul[0], isi_x, y, ukuran=16,
-            lebar=isi_lebar, rata_tengah=True, serif=True, tinggi=8,
+            layout, baris_judul[0], isi_x, y, ukuran=ukuran_utama,
+            lebar=isi_lebar, rata_tengah=True, serif=True,
+            tinggi=tinggi_utama,
         )
-        y += 8
+        y += tinggi_utama + 1.0
         if len(baris_judul) > 1:
             sisa = "\n".join(baris_judul[1:])
-            tinggi_sisa = 5.5 * (len(baris_judul) - 1)
+            ukuran_sisa = 11.5
+            while ukuran_sisa > 9.0:
+                if self._jumlah_baris_bungkus(
+                        sisa, isi_lebar, ukuran_sisa) <= len(
+                        baris_judul) - 1:
+                    break
+                ukuran_sisa -= 0.5
+            baris_sisa = self._jumlah_baris_bungkus(
+                sisa, isi_lebar, ukuran_sisa)
+            tinggi_sisa = baris_sisa * ukuran_sisa * 0.42 + 1.0
             self._label_layout(
-                layout, sisa, isi_x, y, ukuran=11.5,
+                layout, sisa, isi_x, y, ukuran=ukuran_sisa,
                 lebar=isi_lebar, rata_tengah=True, serif=True,
                 tinggi=tinggi_sisa,
             )
             y += tinggi_sisa
         y += 3
 
-        # --- Panah utara ---
+        # --- Panah utara (SVG tertanam) ---
         self._tambah_panah_utara(
             layout, panel_x + panel_lebar / 2.0 - 9, y, 18, 16)
         y += 20  # ruang label skala batang di atas batangnya
@@ -1352,16 +1591,38 @@ class IanTools:
         )
         y += 24
 
-        # --- Legenda otomatis ---
+        # --- Ruang bawah panel dihitung dulu: insert + footer + logo
+        # menempel bawah, legenda memakai sisa ruang di antaranya ---
+        baris_footer = [b for b in footer.splitlines() if b.strip()]
+        tinggi_footer = 5.2 * len(baris_footer)
+        tinggi_logo = 18.0
+        logo_y = panel_kiri_y + panel_tinggi - 4 - tinggi_logo
+        footer_y = logo_y - 3 - tinggi_footer
+        inset_tinggi = 42.0
+        # Label INSERT (8) + inset + label grid bawah inset (5) + jeda
+        ruang_insert = 8 + inset_tinggi + 7
+
+        # --- Legenda otomatis satu kolom, tinggi mengikuti isi ---
         self._label_layout(
             layout, "LEGENDA", isi_x, y, ukuran=12,
             lebar=isi_lebar, serif=True, tinggi=7,
         )
         y += 8
-        legenda_tinggi = 58.0
-        self._tambah_legenda(
-            layout, item_peta, isi_x, y, isi_lebar, legenda_tinggi,
-            judul="", bingkai=False, serif=True)
+        legenda_maks = footer_y - ruang_insert - y - 4
+        if legenda_maks < 40.0:
+            # Judul sangat panjang: inset dipendekkan agar legenda
+            # tetap dapat ruang yang layak.
+            inset_tinggi = max(32.0, inset_tinggi - (40.0 - legenda_maks))
+            ruang_insert = 8 + inset_tinggi + 7
+            legenda_maks = footer_y - ruang_insert - y - 4
+        legenda_maks = max(24.0, legenda_maks)
+        legenda = self._tambah_legenda(
+            layout, item_peta, isi_x, y, isi_lebar, legenda_maks,
+            judul="", bingkai=False, serif=True, kolom=1)
+        try:
+            legenda_tinggi = legenda.sizeWithUnits().height()
+        except Exception:
+            legenda_tinggi = legenda_maks
         y += legenda_tinggi + 4
 
         # --- Insert peta: overview kotak merah, extent jauh lebih
@@ -1371,31 +1632,25 @@ class IanTools:
             lebar=isi_lebar, serif=True, tinggi=7,
         )
         y += 8
-        inset_tinggi = 42.0
         self._tambah_inset(
             layout, item_peta, extent,
             isi_x + 5, y, isi_lebar - 10, inset_tinggi,
             faktor=8.0, kotak_merah=True, grid_geografis=True)
-        y += inset_tinggi + 5
+        y += inset_tinggi + 7  # ruang label grid di bawah insert
 
         # --- Footer institusi + placeholder logo, menempel bawah
         # panel seperti contoh ---
-        baris_footer = [b for b in footer.splitlines() if b.strip()]
-        tinggi_footer = 5.2 * len(baris_footer)
-        tinggi_logo = 18.0
-        logo_y = panel_kiri_y + panel_tinggi - 4 - tinggi_logo
-        footer_y = max(y, logo_y - 3 - tinggi_footer)
+        footer_y = max(y, footer_y)
         self._label_layout(
             layout, "\n".join(baris_footer), isi_x, footer_y,
             ukuran=10.5, lebar=isi_lebar, rata_tengah=True,
             serif=True, tinggi=tinggi_footer,
         )
-        y = logo_y
         lebar_logo = (isi_lebar - 6) / 2.0
         self._kotak_panel(
-            layout, isi_x, y, lebar_logo, tinggi_logo, teks="LOGO")
+            layout, isi_x, logo_y, lebar_logo, tinggi_logo, teks="LOGO")
         self._kotak_panel(
-            layout, isi_x + lebar_logo + 6, y, lebar_logo,
+            layout, isi_x + lebar_logo + 6, logo_y, lebar_logo,
             tinggi_logo, teks="LOGO")
 
         manager.addLayout(layout)
@@ -1405,6 +1660,7 @@ class IanTools:
             "Layout peta formal '{}' (A3 landscape) dibuat meniru "
             "template peta topografi dari {} layer.\n"
             "Judul: {}\n"
+            "Extent peta utama dari {} + buffer 10%.\n"
             "Skala 1:{}; zona {}; {}.\n"
             "Insert peta menampilkan layer project yang sama pada "
             "extent 8x lebih luas dengan kotak merah posisi peta "
@@ -1414,8 +1670,8 @@ class IanTools:
             "legenda, dan panah utara sebelum export PDF/gambar."
             .format(
                 nama, len(layers),
-                " / ".join(baris_judul), skala_teks, zona_teks,
-                catatan_grid)
+                " / ".join(baris_judul), sumber_extent,
+                skala_teks, zona_teks, catatan_grid)
         )
 
 
@@ -2149,10 +2405,14 @@ class IanTools:
         return hasil
 
     def _siapkan_dem_das(self, processing, layer, mode, resolusi,
-                         dialog):
+                         dialog, layer_clip=None):
         """Clip/resample DEM sebelum watershed.
 
-        mode: 'clip_resample', 'clip', 'resample', atau 'penuh'.
+        mode: 'clip_resample', 'clip_vektor_resample', 'clip',
+        'resample', atau 'penuh'. Untuk clip_vektor_resample,
+        layer_clip adalah layer vektor yang extent-nya jadi batas
+        clip (mis. WIUP); yang dipakai extent-nya, bukan mask
+        poligonnya.
         Mengembalikan (dem_input, catatan, estimasi_sel) atau
         (None, pesan_batal, 0) bila dibatalkan/tidak bisa disiapkan.
         DEM geografis (mis. DEMNAS EPSG:4326) di-warp ke UTM setempat
@@ -2161,30 +2421,59 @@ class IanTools:
         crs_layer = layer.crs()
         extent_layer = layer.extent()
 
-        # Extent clip: canvas (CRS project) -> CRS layer, diiris DEM.
+        # Extent clip: canvas (CRS project) atau layer vektor pilihan
+        # (mis. WIUP) -> CRS layer DEM, lalu diiris extent DEM.
         extent_clip = None
-        if mode in ("clip_resample", "clip"):
-            canvas = self.iface.mapCanvas()
-            extent_canvas = canvas.extent() if canvas is not None \
-                else QgsRectangle()
-            if extent_canvas.isEmpty() or extent_canvas.width() <= 0:
-                return None, (
-                    "Extent canvas kosong. Zoom dulu ke area DEM yang "
-                    "mau dianalisis, lalu klik lagi. Analisis dibatalkan."
-                ), 0
-            crs_canvas = canvas.mapSettings().destinationCrs()
-            if crs_canvas.isValid() and crs_layer.isValid() \
-                    and crs_canvas != crs_layer:
+        sumber_clip = ""
+        if mode in ("clip_resample", "clip_vektor_resample", "clip"):
+            if mode == "clip_vektor_resample":
+                if layer_clip is None:
+                    return None, (
+                        "Layer vektor untuk clip belum dipilih. "
+                        "Analisis dibatalkan."), 0
+                extent_sumber_clip = layer_clip.extent()
+                crs_sumber_clip = layer_clip.crs()
+                sumber_clip = "extent layer '{}'".format(
+                    layer_clip.name())
+                if extent_sumber_clip.isEmpty() \
+                        or extent_sumber_clip.width() <= 0 \
+                        or extent_sumber_clip.height() <= 0:
+                    return None, (
+                        "Extent layer '{}' kosong. Periksa layer "
+                        "vektornya, lalu klik lagi. Analisis "
+                        "dibatalkan.".format(layer_clip.name())), 0
+                if not crs_sumber_clip.isValid():
+                    return None, (
+                        "CRS layer '{}' belum terdefinisi, extent-nya "
+                        "tidak bisa dicocokkan ke DEM. Set CRS layer "
+                        "itu dulu (klik kanan layer > Layer CRS > Set "
+                        "Layer CRS), lalu klik lagi. Analisis "
+                        "dibatalkan.".format(layer_clip.name())), 0
+            else:
+                canvas = self.iface.mapCanvas()
+                extent_sumber_clip = canvas.extent() \
+                    if canvas is not None else QgsRectangle()
+                if extent_sumber_clip.isEmpty() \
+                        or extent_sumber_clip.width() <= 0:
+                    return None, (
+                        "Extent canvas kosong. Zoom dulu ke area DEM "
+                        "yang mau dianalisis, lalu klik lagi. "
+                        "Analisis dibatalkan."), 0
+                crs_sumber_clip = canvas.mapSettings().destinationCrs()
+                sumber_clip = "extent canvas"
+            if crs_sumber_clip.isValid() and crs_layer.isValid() \
+                    and crs_sumber_clip != crs_layer:
                 tr = QgsCoordinateTransform(
-                    crs_canvas, crs_layer, QgsProject.instance())
-                extent_canvas = tr.transformBoundingBox(extent_canvas)
-            extent_clip = extent_canvas.intersect(extent_layer)
+                    crs_sumber_clip, crs_layer, QgsProject.instance())
+                extent_sumber_clip = tr.transformBoundingBox(
+                    extent_sumber_clip)
+            extent_clip = extent_sumber_clip.intersect(extent_layer)
             if extent_clip.isEmpty() or extent_clip.width() <= 0 \
                     or extent_clip.height() <= 0:
                 return None, (
-                    "Extent canvas tidak beririsan dengan DEM. Geser/"
-                    "zoom canvas ke area DEM dulu. Analisis dibatalkan."
-                ), 0
+                    "{} tidak beririsan dengan DEM. Periksa posisi/"
+                    "CRS-nya terhadap DEM dulu. Analisis dibatalkan."
+                    .format(sumber_clip.capitalize())), 0
 
         extent_sumber = extent_clip if extent_clip is not None \
             else extent_layer
@@ -2212,7 +2501,8 @@ class IanTools:
             extent_target = QgsRectangle(extent_sumber)
 
         # Resolusi target (meter): pilihan pengguna, atau asli.
-        if mode in ("clip_resample", "resample"):
+        if mode in ("clip_resample", "clip_vektor_resample",
+                    "resample"):
             resolusi_target = float(resolusi)
         elif geografis:
             # Ukuran piksel asli derajat -> meter kira-kira.
@@ -2273,8 +2563,10 @@ class IanTools:
                 "Clip/resample DEM tidak menghasilkan output. "
                 "Analisis dibatalkan."), 0
         catatan = (
-            "DEM disiapkan: {} x {} sel (estimasi), resolusi {:.1f} m, "
-            "CRS {}.".format(
+            "DEM disiapkan{}: {} x {} sel (estimasi), resolusi "
+            "{:.1f} m, CRS {}.".format(
+                " (clip ke {})".format(sumber_clip)
+                if sumber_clip else "",
                 self._fmt_ribuan(kolom), self._fmt_ribuan(baris),
                 resolusi_target,
                 crs_target.authid() if crs_target.isValid() else "-"))
@@ -2322,6 +2614,7 @@ class IanTools:
                                and layer.crs().isGeographic()) else "satuan CRS"
         pilihan = [
             "Clip ke extent canvas + resample 30 m (disarankan)",
+            "Clip ke extent layer vektor pilihan + resample 30 m",
             "Clip ke extent canvas saja (resolusi asli)",
             "Resample saja, seluruh DEM (resolusi ditanyakan)",
             "Seluruh DEM resolusi asli (berat, bisa lama sekali)",
@@ -2344,13 +2637,54 @@ class IanTools:
             return
         mode = {
             pilihan[0]: "clip_resample",
-            pilihan[1]: "clip",
-            pilihan[2]: "resample",
-            pilihan[3]: "penuh",
+            pilihan[1]: "clip_vektor_resample",
+            pilihan[2]: "clip",
+            pilihan[3]: "resample",
+            pilihan[4]: "penuh",
         }[dipilih]
 
+        # Clip ke layer vektor: tanya layernya, default layer yang
+        # namanya mengandung "wiup" bila ada (mis. "wiup — entities"
+        # dari DXF), selain itu layer vektor pertama.
+        layer_clip = None
+        if mode == "clip_vektor_resample":
+            layer_vektor = [
+                lyr for lyr in
+                QgsProject.instance().mapLayers().values()
+                if isinstance(lyr, QgsVectorLayer) and lyr.isValid()
+                and not lyr.extent().isEmpty()]
+            if not layer_vektor:
+                self._tulis_output(
+                    "Tidak ada layer vektor di project untuk clip. "
+                    "Tambahkan dulu layer batasnya (mis. WIUP), atau "
+                    "pilih clip ke extent canvas. Analisis "
+                    "dibatalkan, tidak ada proses yang jalan.")
+                return
+            label_layer = []
+            for i, lyr in enumerate(layer_vektor):
+                nama = lyr.name()
+                if [l.name() for l in layer_vektor].count(nama) > 1:
+                    nama = "{} ({})".format(nama, i + 1)
+                label_layer.append(nama)
+            indeks_default = 0
+            for i, lyr in enumerate(layer_vektor):
+                if "wiup" in lyr.name().lower():
+                    indeks_default = i
+                    break
+            dipilih_layer, ok = QInputDialog.getItem(
+                self.iface.mainWindow(), "IanTools — Analisis DAS",
+                "Clip DEM ke extent layer vektor:",
+                label_layer, indeks_default, False)
+            if not ok:
+                self._tulis_output(
+                    "Analisis DAS dibatalkan, tidak ada proses "
+                    "yang jalan.")
+                return
+            layer_clip = layer_vektor[label_layer.index(dipilih_layer)]
+
         resolusi = 30.0
-        if mode in ("clip_resample", "resample"):
+        if mode in ("clip_resample", "clip_vektor_resample",
+                    "resample"):
             resolusi, ok = QInputDialog.getDouble(
                 self.iface.mainWindow(), "IanTools — Analisis DAS",
                 "Resolusi DEM hasil resample (m):",
@@ -2360,13 +2694,9 @@ class IanTools:
                     "Analisis DAS dibatalkan, tidak ada proses yang jalan.")
                 return
 
-        ambang, ok = QInputDialog.getInt(
-            self.iface.mainWindow(), "IanTools",
-            "Ambang akumulasi aliran (sel) untuk batas DAS:", 1000, 10, 10000000)
-        if not ok:
-            self._tulis_output(
-                "Analisis DAS dibatalkan, tidak ada proses yang jalan.")
-            return
+        # Ambang akumulasi aliran ditanyakan nanti, sesudah DEM
+        # disiapkan, supaya default-nya bisa menyesuaikan ukuran
+        # DEM hasil clip/resample (bukan DEM aslinya).
 
         # --- Jalankan dengan dialog progres; UI dikunci dari klik
         # ulang selama proses, tombol Batalkan tetap hidup. ---
@@ -2389,7 +2719,8 @@ class IanTools:
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             dem, catatan_siap, estimasi_sel = self._siapkan_dem_das(
-                processing, layer, mode, resolusi, dialog)
+                processing, layer, mode, resolusi, dialog,
+                layer_clip=layer_clip)
             if dem is None:
                 self._tulis_output(catatan_siap)
                 return
@@ -2406,11 +2737,51 @@ class IanTools:
                 if jawab != QMessageBox.Yes:
                     self._tulis_output(
                         "Analisis DAS dibatalkan sebelum watershed "
-                        "jalan. Kecilkan extent canvas atau naikkan "
+                        "jalan. Kecilkan extent clip atau naikkan "
                         "resolusi resample, lalu coba lagi.")
                     return
 
             catatan = [catatan_siap]
+
+            # Ambang akumulasi aliran: default 1% jumlah sel DEM
+            # hasil persiapan, dibatasi 50-5.000 sel. Ambang tetap
+            # besar (mis. 5.000) di DEM clip kecil (mis. 98 x 79 =
+            # 7.742 sel) membuat basin dan jaringan sungai kosong,
+            # karena hampir tidak ada sel yang akumulasinya
+            # mencapai ambang itu.
+            ambang_default = max(
+                50, min(5000, int(round(estimasi_sel * 0.01))))
+            dialog.hide()
+            ambang, ok = QInputDialog.getInt(
+                self.iface.mainWindow(), "IanTools — Analisis DAS",
+                "DEM hasil persiapan kira-kira {} sel.\n"
+                "Ambang akumulasi aliran (sel) untuk batas DAS dan "
+                "jaringan sungai:\n"
+                "Ambang kecil = jaringan sungai rapat, basin "
+                "kecil-kecil banyak. Ambang besar = hanya sungai "
+                "utama, basin besar-besar sedikit. Ambang mendekati "
+                "atau melebihi jumlah sel DEM membuat basin dan "
+                "jaringan sungai kosong.\n"
+                "Default {} sel = 1% jumlah sel DEM hasil persiapan "
+                "(dibatasi 50-5.000 sel).".format(
+                    self._fmt_ribuan(estimasi_sel),
+                    self._fmt_ribuan(ambang_default)),
+                ambang_default, 10, 10000000)
+            if not ok:
+                self._tulis_output(
+                    "Analisis DAS dibatalkan, DEM hasil persiapan "
+                    "tidak dipakai dan tidak ada layer hasil yang "
+                    "ditambahkan.")
+                return
+            if ambang >= estimasi_sel:
+                catatan.append(
+                    "Peringatan: ambang {} sel mendekati/melebihi "
+                    "jumlah sel DEM hasil persiapan ({} sel), basin "
+                    "dan jaringan sungai kemungkinan kosong. Kecilkan "
+                    "ambang lalu klik lagi bila hasilnya kosong."
+                    .format(self._fmt_ribuan(ambang),
+                            self._fmt_ribuan(estimasi_sel)))
+
             if self._algoritma_ada("grass7:r.fill.dir"):
                 try:
                     hasil_fill = self._jalankan_dengan_feedback(
@@ -2474,9 +2845,14 @@ class IanTools:
             self._tambah_hasil(hasil, "accumulation", "Akumulasi aliran - {}".format(layer.name()))
             self._tambah_hasil(hasil, "stream", "Jaringan sungai - {}".format(layer.name()))
             catatan.append(
-                "Analisis DAS selesai via GRASS r.watershed (ambang {} sel): "
+                "Analisis DAS selesai via GRASS r.watershed (ambang {} sel, "
+                "{:.2g}% dari DEM hasil persiapan): "
                 "layer basin, akumulasi aliran, dan jaringan sungai ditambahkan. "
-                "Untuk batas DAS satu outlet, pakai r.water.outlet dengan titik outlet.".format(ambang))
+                "Kalau basin/jaringan sungai kosong atau terlalu rapat, "
+                "klik lagi dan ubah ambangnya. "
+                "Untuk batas DAS satu outlet, pakai r.water.outlet dengan titik outlet.".format(
+                    self._fmt_ribuan(ambang),
+                    100.0 * ambang / max(1, estimasi_sel)))
             self._tulis_output("\n".join(catatan))
         finally:
             self._das_berjalan = False
