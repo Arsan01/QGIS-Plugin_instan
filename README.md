@@ -1,5 +1,12 @@
 # IanTools — Plugin QGIS untuk Peta Tambang
 
+## ⬇️ [DOWNLOAD IanTools.zip](https://github.com/Arsan01/QGIS-Plugin_instan/raw/main/IanTools.zip)
+
+**Cara install:** klik tombol download di atas → buka QGIS →
+**Plugins → Manage and Install Plugins → Install from ZIP** →
+pilih file `IanTools.zip` yang baru diunduh → **Install Plugin** →
+restart QGIS. Selesai, panel IanTools muncul di QGIS kamu.
+
 Plugin QGIS 3.x oleh Muhammad Sanjaya Ardy Wibowo & Jung Lee-an
 (versi 1.8.0). Panel (dock) + menu + toolbar dengan 11 tombol alat
 bantu peta tambang dan geologi: layout peta formal A3, kontur
