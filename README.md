@@ -8,7 +8,7 @@ pilih file `IanTools.zip` yang baru diunduh → **Install Plugin** →
 restart QGIS. Selesai, panel IanTools muncul di QGIS kamu.
 
 Plugin QGIS 3.x oleh Muhammad Sanjaya Ardy Wibowo & Jung Lee-an
-(versi 1.8.0). Panel (dock) + menu + toolbar dengan 11 tombol alat
+(versi 1.8.1). Panel (dock) + menu + toolbar dengan 11 tombol alat
 bantu peta tambang dan geologi: layout peta formal A3, kontur
 mayor/minor + kelas lereng Van Zuidam, analisis DAS, sayatan A-A'
 korelasi bor, geostatistik dasar, zona UTM, dan unduh DEM

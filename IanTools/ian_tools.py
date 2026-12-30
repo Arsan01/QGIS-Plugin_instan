@@ -3273,6 +3273,28 @@ class IanTools:
                       "tebal_interval", "interval_thickness"])
         if None in (f_nama, f_elev, f_lito, f_tebal):
             return
+        if f_tebal == f_elev:
+            self._tulis_output(
+                "Field tebal dan elevasi collar tidak boleh sama "
+                "('{}'). Pilih field tebal interval yang benar, "
+                "lalu klik tombol sayatan lagi.".format(f_tebal))
+            return
+        # Field kedalaman from/to (bila ada) dipakai mengurutkan
+        # interval dan menghitung tebal = to - from, agar urutan
+        # lapisan tidak bergantung urutan baris data.
+        nama_field = [fld.name() for fld in bor.fields()]
+        def _cari_field(kandidat):
+            for k in kandidat:
+                for nf in nama_field:
+                    if nf.lower() == k:
+                        return nf
+            return None
+        f_from = _cari_field(["dept_from", "depth_from", "from_m",
+                              "depthfrom", "from"])
+        f_to = _cari_field(["dept_to", "depth_to", "to_m",
+                            "depthto", "to"])
+        if f_from is None or f_to is None:
+            f_from = f_to = None
         toleransi, ok = QInputDialog.getDouble(
             self.iface.mainWindow(), "IanTools — Sayatan A-A'",
             "Toleransi jarak bor dari garis sayatan (m):\n"
@@ -3308,14 +3330,47 @@ class IanTools:
         # project (bug lama: 125 bor ikut semua).
         bor_dict = {}
         bor_ditolak = set()
-        for f in bor.getFeatures():
+        # Bor dengan baris tidak valid ditolak seluruhnya dan
+        # namanya dilaporkan; baris buruk tidak dilewati diam-diam
+        # karena lapisan di bawahnya akan ikut naik.
+        bor_invalid = {}
+        for urut, f in enumerate(bor.getFeatures()):
+            nama_mentah = f[f_nama]
+            nama = "" if nama_mentah is None else str(nama_mentah).strip()
+            if not nama:
+                nama = "(tanpa nama)"
             if not f.geometry() or f.geometry().isEmpty():
+                bor_invalid.setdefault(nama, "geometri kosong")
                 continue
             try:
                 elev = float(f[f_elev]); tebal = float(f[f_tebal])
             except (TypeError, ValueError):
+                bor_invalid.setdefault(
+                    nama, "elevasi collar/tebal kosong atau bukan angka")
                 continue
-            nama = str(f[f_nama]).strip()
+            if not math.isfinite(elev) or not math.isfinite(tebal) \
+                    or tebal <= 0:
+                bor_invalid.setdefault(
+                    nama, "elevasi collar/tebal tidak valid")
+                continue
+            kunci_urut = float(urut)
+            if f_from is not None:
+                try:
+                    d_from = float(f[f_from]); d_to = float(f[f_to])
+                except (TypeError, ValueError):
+                    bor_invalid.setdefault(
+                        nama, "kedalaman from/to kosong atau bukan angka")
+                    continue
+                if not math.isfinite(d_from) or not math.isfinite(d_to) \
+                        or d_to <= d_from:
+                    bor_invalid.setdefault(
+                        nama, "kedalaman from/to tidak konsisten "
+                              "(to harus > from)")
+                    continue
+                # Tebal dari kedalaman lebih dapat dipercaya
+                # daripada field tebal yang mungkin salah isi.
+                tebal = d_to - d_from
+                kunci_urut = d_from
             geom_titik = self._geom_ke_crs(
                 f.geometry(), bor.crs(), crs_metrik)
             jarak_tegak = geom_garis.distance(geom_titik)
@@ -3326,8 +3381,21 @@ class IanTools:
             entri = bor_dict.setdefault(nama, {
                 "nama": nama, "jarak": jarak, "elev": elev,
                 "jarak_tegak": jarak_tegak, "interval": []})
-            entri["interval"].append((str(f[f_lito]), tebal))
+            entri["interval"].append((kunci_urut, str(f[f_lito]), tebal))
+        for nama in bor_invalid:
+            bor_dict.pop(nama, None)
+            bor_ditolak.discard(nama)
+        for entri in bor_dict.values():
+            entri["interval"] = [
+                (lito, tebal) for _k, lito, tebal in
+                sorted(entri["interval"], key=lambda t: t[0])]
         daftar = sorted(bor_dict.values(), key=lambda b: b["jarak"])
+        teks_invalid = ""
+        if bor_invalid:
+            teks_invalid = (
+                " Bor ditolak karena data tidak valid: {}.".format(
+                    "; ".join("{} ({})".format(n, a) for n, a in
+                              sorted(bor_invalid.items()))))
         if len(daftar) < 2:
             self._tulis_output(
                 "Minimal 2 bor dalam toleransi {:.0f} m dari garis "
@@ -3335,9 +3403,9 @@ class IanTools:
                 "toleransi). Perbesar toleransi atau geser garis "
                 "sayatan melewati titik bor, lalu coba lagi. "
                 "Field terpilih: nama={}, collar={}, litologi={}, "
-                "tebal={}.".format(
+                "tebal={}.{}".format(
                     toleransi, len(daftar), len(bor_ditolak),
-                    f_nama, f_elev, f_lito, f_tebal))
+                    f_nama, f_elev, f_lito, f_tebal, teks_invalid))
             return
         path, _ = QFileDialog.getSaveFileName(
             self.iface.mainWindow(), "Simpan penampang sayatan A-A'",
@@ -3357,11 +3425,11 @@ class IanTools:
             "Field terpilih: nama={}, collar={}, litologi={}, "
             "tebal={}.\nFile: {}\n"
             "Perlapisan diinterpolasi lurus antar bor sejenis urutan interval; "
-            "cek lagi korelasinya secara geologi sebelum dipakai.".format(
+            "cek lagi korelasinya secara geologi sebelum dipakai.{}".format(
                 cara, len(daftar), toleransi, len(bor_ditolak),
                 ", ".join(b["nama"] for b in daftar), panjang_garis,
                 crs_metrik.authid(), f_nama, f_elev, f_lito, f_tebal,
-                path))
+                path, teks_invalid))
 
     @staticmethod
     def _batas_bor(b):

@@ -10,6 +10,17 @@ versi di `metadata.txt`): `IanTools.zip` = 0.1, `IanTools_1.0.zip` =
 0.3.6–0.3.7, 0.4.0, 1.6.1, 1.7.1–1.7.2) hanya tercatat di catatan
 di bawah, tanpa snapshot kode terpisah.
 
+## 1.8.1
+
+Perbaikan fungsi sayatan A-A' (masukan review Claude): baris dengan
+elevasi collar/tebal kosong atau bukan angka tidak lagi dilewati
+diam-diam — bor itu ditolak seluruhnya dan namanya beserta alasannya
+ditampilkan di panel output; pilihan field tebal yang sama dengan
+field elevasi collar ditolak dengan pesan jelas; bila layer punya
+field kedalaman from/to (mis. `dept_from`/`dept_to`), interval
+diurutkan dari `from` dan tebal dihitung dari `to - from`, jadi
+urutan lapisan tidak bergantung urutan baris data.
+
 ## 1.8.0
 
 tombol 5 Layout Peta Formal mengikuti struktur contoh peta sequence tambang Arsan — panel kanan **berkotak per bagian**: kotak judul, kotak kompas + skala, kotak sistem referensi koordinat, kotak legenda, kotak tabel tonase (bila diisi), kotak insert peta, dan kotak informasi/footer + placeholder logo. Panah utara sekarang **kompas bintang 8 arah hitam-putih berlabel U/B/T/S** (Utara/Barat/Timur/Selatan) seperti gambar kiriman, menggantikan label N/W/E/S. Saat tombol diklik, urutan dialognya: (1) **jenis peta** — Peta Kontur/Topografi, Peta Kemajuan Tambang/Sequence, Peta Kelas Lereng, Peta DAS, Peta Geologi, atau Umum — judul default menyesuaikan jenisnya; (2) **layer legenda** dengan checkbox daftar layer project, default tercentang layer yang sedang terlihat, jadi legenda hanya berisi layer pilihan (layer di peta utama tidak diubah; boleh kosong); (3) judul multi-baris bisa diedit; (4) **tabel tonase opsional** — tanpa tabel, atau isi manual per baris format `Nama | BCM | Tonase` (default Cadangan/Waste/ Total, maksimal 6 baris; untuk peta sequence pilihan isi manual jadi default); (5) informasi/footer bisa diedit. Ruang legenda dan insert menyesuaikan ada/tidaknya tabel. Belum diuji visual di QGIS Arsan.
