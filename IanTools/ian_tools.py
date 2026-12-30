@@ -21,7 +21,10 @@ Fitur (dock panel + menu + toolbar):
                           pilihan daerah Indonesia (koordinat meter
                           saja tidak bisa menentukan zona).
 7. Kontur + Van Zuidam  : kontur mayor/minor berlabel + kelas lereng
-                          Van Zuidam dari DEM.
+                          Van Zuidam dari DEM. DEM geografis (derajat)
+                          di-warp ke UTM meter setempat sebelum slope
+                          persen dihitung, dan simbologi kelas lereng
+                          paletted hijau-kuning-merah dipasang otomatis.
 8. Analisis DAS         : watershed dari DEM (butuh GRASS); ada
                           peringatan ukuran raster, clip canvas +
                           resample (default 30 m), dialog progres
@@ -100,6 +103,11 @@ try:
     from qgis.core import QgsProcessingFeedback
 except ImportError:
     QgsProcessingFeedback = None
+
+try:
+    from qgis.core import QgsPalettedRasterRenderer
+except ImportError:  # API symbology raster beda di QGIS lama
+    QgsPalettedRasterRenderer = None
 
 try:
     from qgis.core import QgsProcessingParameterDefinition
@@ -1262,6 +1270,180 @@ class IanTools:
             pass
         return catatan
 
+    # Kelas lereng Van Zuidam: (nilai, batas bawah %, batas atas %,
+    # label, warna). Warna hijau (datar) -> kuning -> merah (terjal).
+    KELAS_VAN_ZUIDAM = [
+        (1, 0.0, 2.0, "1 - Datar (0-2%)", "#1a9850"),
+        (2, 2.0, 7.0, "2 - Landai (2-7%)", "#66bd63"),
+        (3, 7.0, 15.0, "3 - Miring (7-15%)", "#a6d96a"),
+        (4, 15.0, 30.0, "4 - Agak curam (15-30%)", "#fee08b"),
+        (5, 30.0, 70.0, "5 - Curam (30-70%)", "#fdae61"),
+        (6, 70.0, 140.0, "6 - Sangat curam (70-140%)", "#f46d43"),
+        (7, 140.0, None, "7 - Terjal (>140%)", "#d73027"),
+    ]
+
+    def _dem_meter_untuk_slope(self, processing, layer, catatan):
+        """Siapkan DEM bersatuan meter untuk hitung slope persen.
+
+        Mengembalikan (dem_input, scale_gdal) atau (None, pesan_gagal).
+        scale_gdal adalah parameter SCALE gdal:slope (rasio satuan
+        vertikal terhadap horizontal); 1.0 bila DEM sudah meter.
+
+        Kenapa wajib: slope persen = 100 * dz/dx. Bila DEM geografis
+        (EPSG:4326, mis. Copernicus GLO-30 / DEMNAS), dx terbaca
+        dalam derajat (~0,00028 derajat per piksel 30 m), sehingga
+        slope membengkak sekitar 111.320x (meter per derajat) dan
+        nilainya jutaan persen. DEM seperti itu di-warp dulu ke UTM
+        setempat (meter). Bila gdal:warpreproject tidak ada, dipakai
+        SCALE = meter per derajat bujur setempat (perilaku gdaldem
+        untuk data lat/lon) agar slope tetap benar.
+        """
+        crs = layer.crs()
+        cell_x = abs(layer.rasterUnitsPerPixelX())
+        if not crs.isValid():
+            if cell_x < 0.01:
+                return None, (
+                    "CRS DEM tidak terdefinisi dan ukuran pikselnya "
+                    "({:g}) tampak derajat, bukan meter. Set CRS layer "
+                    "DEM dulu (klik kanan layer > Layer CRS > Set "
+                    "Layer CRS, mis. EPSG:4326 untuk DEM geografis "
+                    "atau EPSG UTM yang benar), lalu klik tombol ini "
+                    "lagi. Kelas Van Zuidam tidak dibuat agar slope "
+                    "tidak salah skala.".format(cell_x))
+            catatan.append(
+                "Peringatan: CRS DEM tidak terdefinisi; ukuran piksel "
+                "{:g} diasumsikan meter untuk slope.".format(cell_x))
+            return layer, 1.0
+
+        satuan = crs.mapUnits()
+        if not crs.isGeographic() and \
+                satuan == QgsUnitTypes.DistanceMeters:
+            if cell_x < 0.01:
+                return None, (
+                    "CRS DEM mengaku meter ({}) tetapi ukuran "
+                    "pikselnya {:g}, tampak derajat. CRS layer "
+                    "kemungkinan salah label; set CRS yang benar "
+                    "dulu, lalu klik tombol ini lagi. Kelas Van "
+                    "Zuidam tidak dibuat agar slope tidak salah "
+                    "skala.".format(crs.authid() or "-", cell_x))
+            return layer, 1.0
+
+        # CRS geografis (derajat) atau satuan horizontal bukan meter:
+        # warp ke UTM setempat. Centroid ditransform ke bujur/lintang
+        # untuk menentukan zona.
+        pusat = layer.extent().center()
+        wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+        tr = QgsCoordinateTransform(crs, wgs, QgsProject.instance())
+        titik = tr.transform(QgsPointXY(pusat.x(), pusat.y()))
+        lon, lat = titik.x(), titik.y()
+        if (not math.isfinite(lon) or not math.isfinite(lat)
+                or not (-180.0 <= lon <= 180.0)
+                or not (-90.0 <= lat <= 90.0)):
+            return None, (
+                "Centroid DEM di luar rentang bujur/lintang sesudah "
+                "transform (lon {:g}, lat {:g}); CRS layer "
+                "kemungkinan salah label. Set CRS DEM yang benar "
+                "dulu, lalu klik tombol ini lagi. Kelas Van Zuidam "
+                "tidak dibuat.".format(lon, lat))
+        zona = max(1, min(60, int((lon + 180) // 6) + 1))
+        epsg = (32600 if lat >= 0 else 32700) + zona
+        crs_target = QgsCoordinateReferenceSystem(
+            "EPSG:{}".format(epsg))
+
+        # Resolusi target meter kira-kira sama dengan piksel asli.
+        if crs.isGeographic() or \
+                satuan == QgsUnitTypes.DistanceDegrees:
+            meter_per_derajat = 111320.0 * max(
+                0.2, math.cos(math.radians(lat)))
+            resolusi = cell_x * meter_per_derajat
+        else:
+            faktor = {
+                QgsUnitTypes.DistanceKilometers: 1000.0,
+                QgsUnitTypes.DistanceCentimeters: 0.01,
+                QgsUnitTypes.DistanceMillimeters: 0.001,
+                QgsUnitTypes.DistanceFeet: 0.3048,
+                QgsUnitTypes.DistanceYards: 0.9144,
+                QgsUnitTypes.DistanceMiles: 1609.344,
+            }.get(satuan, 1.0)
+            meter_per_derajat = None
+            resolusi = cell_x * faktor
+        resolusi = max(1.0, round(resolusi))
+
+        if self._algoritma_ada("gdal:warpreproject"):
+            hasil = processing.run("gdal:warpreproject", {
+                "INPUT": layer,
+                "SOURCE_CRS": crs,
+                "TARGET_CRS": crs_target,
+                "RESAMPLING": 1,  # bilinear, halus untuk DEM
+                "NODATA": None,
+                "TARGET_RESOLUTION": resolusi,
+                "OPTIONS": "",
+                "DATA_TYPE": 0,
+                "TARGET_EXTENT": None,
+                "TARGET_EXTENT_CRS": None,
+                "MULTITHREADING": True,
+                "EXTRA": "",
+                "OUTPUT": "TEMPORARY_OUTPUT"})
+            dem = hasil.get("OUTPUT") if isinstance(hasil, dict) \
+                else None
+            if dem is None:
+                return None, (
+                    "Warp DEM ke UTM (EPSG:{}) tidak menghasilkan "
+                    "output. Kelas Van Zuidam tidak dibuat."
+                    .format(epsg))
+            catatan.append(
+                "DEM {} ({}) di-warp ke EPSG:{} (UTM zona {}{}, "
+                "meter) resolusi {:.0f} m sebelum slope dihitung, "
+                "agar slope persen tidak salah skala derajat."
+                .format(layer.name(), crs.authid() or "-",
+                        epsg, zona, "N" if lat >= 0 else "S",
+                        resolusi))
+            return dem, 1.0
+
+        if meter_per_derajat is not None:
+            catatan.append(
+                "gdal:warpreproject tidak tersedia, slope dihitung "
+                "dari DEM derajat dengan SCALE {:.0f} (meter per "
+                "derajat bujur setempat) agar persennya benar."
+                .format(meter_per_derajat))
+            return layer, meter_per_derajat
+        return None, (
+            "Satuan horizontal DEM bukan meter dan "
+            "gdal:warpreproject tidak tersedia untuk warp ke UTM. "
+            "Kelas Van Zuidam tidak dibuat agar slope tidak salah "
+            "skala.")
+
+    def _simbol_van_zuidam(self, layer):
+        """Pasang simbologi paletted/unique values kelas 1-7.
+
+        Mengembalikan teks catatan; tidak melempar exception agar
+        kegagalan simbology tidak membatalkan layer kelas lereng.
+        """
+        if layer is None or not isinstance(layer, QgsRasterLayer):
+            return "Simbologi Van Zuidam dilewati: layer tidak ada."
+        if QgsPalettedRasterRenderer is None:
+            return ("Simbologi Van Zuidam dilewati: API "
+                    "QgsPalettedRasterRenderer tidak tersedia di "
+                    "QGIS ini; atur manual Paletted/Unique values "
+                    "kelas 1-7 di Layer Properties > Symbology.")
+        try:
+            kelas = [
+                QgsPalettedRasterRenderer.Class(
+                    float(nilai), QColor(warna), label)
+                for nilai, _bawah, _atas, label, warna
+                in self.KELAS_VAN_ZUIDAM
+            ]
+            renderer = QgsPalettedRasterRenderer(
+                layer.dataProvider(), 1, kelas)
+            layer.setRenderer(renderer)
+            layer.triggerRepaint()
+        except Exception:
+            return ("Simbologi paletted Van Zuidam gagal dipasang:\n"
+                    + traceback.format_exc(limit=2))
+        return ("Simbologi kelas lereng dipasang otomatis "
+                "(paletted/unique values, hijau datar -> kuning -> "
+                "merah terjal).")
+
     def _kontur_van_zuidam(self):
         layer = self._layer_aktif()
         if layer is None:
@@ -1310,37 +1492,74 @@ class IanTools:
                         layer_kontur, interval, interval_mayor))
         else:
             catatan.append("Algoritma gdal:contour tidak tersedia (GDAL provider mati).")
-        # Slope persen lalu reklasifikasi Van Zuidam
+        # Slope persen lalu reklasifikasi Van Zuidam. DEM harus
+        # bersatuan meter dulu: DEM geografis (derajat) di-warp ke
+        # UTM setempat, kalau tidak slope persen membengkak
+        # ~111.320x (lihat _dem_meter_untuk_slope).
+        dem_slope, scale_atau_pesan = self._dem_meter_untuk_slope(
+            processing, layer, catatan)
         slope_layer = None
-        if self._algoritma_ada("gdal:slope"):
+        slope_derajat = False
+        if dem_slope is None:
+            catatan.append(scale_atau_pesan)
+        elif self._algoritma_ada("gdal:slope"):
             hasil = processing.run("gdal:slope", {
-                "INPUT": layer, "BAND": 1, "SCALE": 1.0,
+                "INPUT": dem_slope, "BAND": 1,
+                "SCALE": float(scale_atau_pesan),
                 "AS_PERCENT": True, "COMPUTE_EDGES": False,
                 "ZEVENBERGEN": False, "OPTIONS": "", "EXTRA": "",
                 "OUTPUT": "TEMPORARY_OUTPUT"})
             slope_layer = hasil.get("OUTPUT")
         elif self._algoritma_ada("native:slope"):
-            hasil = processing.run("native:slope", {
-                "INPUT": layer, "Z_FACTOR": 1.0,
-                "OUTPUT": "TEMPORARY_OUTPUT"})
-            slope_layer = hasil.get("OUTPUT")
-            catatan.append("Catatan: native:slope menghasilkan derajat, kelas persen Van Zuidam jadi pendekatan.")
+            # native:slope hanya jalan benar di DEM meter dan
+            # hasilnya derajat kemiringan. Kelas persen Van Zuidam
+            # tetap tepat lewat batas derajat atan(persen/100).
+            if float(scale_atau_pesan) != 1.0:
+                catatan.append(
+                    "gdal:slope tidak tersedia dan DEM masih "
+                    "derajat; native:slope akan salah skala, kelas "
+                    "Van Zuidam tidak dibuat.")
+            else:
+                hasil = processing.run("native:slope", {
+                    "INPUT": dem_slope, "Z_FACTOR": 1.0,
+                    "OUTPUT": "TEMPORARY_OUTPUT"})
+                slope_layer = hasil.get("OUTPUT")
+                slope_derajat = True
+                catatan.append(
+                    "Catatan: gdal:slope tidak tersedia, dipakai "
+                    "native:slope (derajat); batas kelas Van Zuidam "
+                    "dikonversi atan(persen/100) agar setara persen.")
         if slope_layer is not None and self._algoritma_ada("native:reclassifybytable"):
-            tabel = [0, 2, 1, 2, 7, 2, 7, 15, 3, 15, 30, 4,
-                     30, 70, 5, 70, 140, 6, 140, 100000, 7]
+            # Tabel [min, maks, kelas, ...]. Batas atas kelas 7
+            # dibuat sangat besar dan NODATA_FOR_MISSING True agar
+            # nilai slope ekstrem tidak lolos apa adanya (dulu
+            # batas 100000 + missing dipertahankan membuat nilai
+            # slope raksasa ikut masuk layer kelas).
+            tabel = []
+            for nilai, bawah, atas, _label, _warna in \
+                    self.KELAS_VAN_ZUIDAM:
+                if slope_derajat:
+                    bawah = math.degrees(math.atan(bawah / 100.0))
+                    atas = 90.0 if atas is None else math.degrees(
+                        math.atan(atas / 100.0))
+                elif atas is None:
+                    atas = 999999999.0
+                tabel.extend([bawah, atas, nilai])
             hasil = processing.run("native:reclassifybytable", {
                 "INPUT_RASTER": slope_layer, "RASTER_BAND": 1,
                 "TABLE": tabel, "NO_DATA": -9999,
-                "RANGE_BOUNDARIES": 0, "NODATA_FOR_MISSING": False,
+                # 1 = min <= value < max, agar slope 0% masuk kelas 1
+                "RANGE_BOUNDARIES": 1, "NODATA_FOR_MISSING": True,
                 "DATA_TYPE": 5, "OUTPUT": "TEMPORARY_OUTPUT"})
-            self._tambah_hasil(hasil, "OUTPUT",
-                                "Kelas Lereng Van Zuidam - {}".format(layer.name()))
+            layer_vz = self._tambah_hasil(
+                hasil, "OUTPUT",
+                "Kelas Lereng Van Zuidam - {}".format(layer.name()))
             catatan.append(
                 "Kelas lereng Van Zuidam ditambahkan: 1=datar 0-2%, "
                 "2=landai 2-7%, 3=miring 7-15%, 4=agak curam 15-30%, "
-                "5=curam 30-70%, 6=sangat curam 70-140%, 7=terjal >140%. "
-                "Atur simbologi paletted/unique values di Layer Properties.")
-        else:
+                "5=curam 30-70%, 6=sangat curam 70-140%, 7=terjal >140%.")
+            catatan.append(self._simbol_van_zuidam(layer_vz))
+        elif dem_slope is not None:
             catatan.append("Slope/reclassify tidak tersedia, kelas Van Zuidam tidak dibuat.")
         self._tulis_output("\n".join(catatan))
 
@@ -1987,11 +2206,23 @@ class IanTools:
 
     @staticmethod
     def _batas_bor(b):
-        """Daftar (litologi, elev_atas, elev_bawah) dari collar ke bawah."""
+        """Daftar zona (litologi, elev_atas, elev_bawah) dari collar.
+
+        Interval berurutan dengan litologi sama digabung menjadi satu
+        zona, sehingga garis gambar hanya muncul di kontak antar
+        litologi berbeda, bukan di tiap batas interval (mis. 1 m).
+        Litologi sama yang terpisah litologi lain tetap zona sendiri.
+        Dipakai bersama renderer matplotlib dan fallback QPainter.
+        """
         hasil, z = [], b["elev"]
         for lito, tebal in b["interval"]:
-            hasil.append((lito, z, z - tebal))
-            z -= tebal
+            bawah = z - tebal
+            if hasil and hasil[-1][0].strip().lower() == \
+                    str(lito).strip().lower():
+                hasil[-1] = (hasil[-1][0], hasil[-1][1], bawah)
+            else:
+                hasil.append((lito, z, bawah))
+            z = bawah
         return hasil
 
     # Warna tetap per nama litologi (keyword dicocokkan lowercase).
