@@ -12,10 +12,13 @@ Fitur (dock panel + menu + toolbar):
 4. Layout peta cepat    : buat print layout sederhana dari tampilan canvas
                           (peta + judul + legenda otomatis + peta inset
                           overview + skala batang + panah utara teks).
-5. Layout peta formal   : print layout A3 landscape otomatis dari layer
-                          project (peta + grid koordinat, panel kanan berisi
-                          judul, panah utara, skala batang, legenda, peta
-                          inset, dan kotak pengesahan).
+5. Layout peta formal   : print layout A3 landscape meniru template
+                          peta topografi (panel peta kiri grid ganda UTM
+                          meter + geografis DMS, panel kanan judul
+                          multi-baris, panah utara, skala batang + skala
+                          angka, sistem referensi koordinat, legenda,
+                          insert peta kotak merah, footer institusi,
+                          placeholder logo).
 6. Zona UTM             : zona UTM + EPSG dari centroid layer aktif;
                           koordinat meter tanpa CRS benar ditawari
                           pilihan daerah Indonesia (koordinat meter
@@ -50,7 +53,16 @@ import urllib.error
 import urllib.request
 
 from PyQt5.QtCore import Qt, QUrl
-from PyQt5.QtGui import QColor, QDesktopServices, QIcon, QImage, QPainter, QPen, QPolygonF
+from PyQt5.QtGui import (
+    QColor,
+    QDesktopServices,
+    QFont,
+    QIcon,
+    QImage,
+    QPainter,
+    QPen,
+    QPolygonF,
+)
 from PyQt5.QtCore import QPointF
 from PyQt5.QtWidgets import (
     QAction,
@@ -98,6 +110,12 @@ try:
     from qgis.core import QgsLayoutItemMapOverview
 except ImportError:
     QgsLayoutItemMapOverview = None
+
+try:
+    from qgis.core import QgsFillSymbol, QgsLayoutItemPicture
+except ImportError:  # API beda di QGIS lama
+    QgsFillSymbol = None
+    QgsLayoutItemPicture = None
 
 try:
     from qgis.core import QgsProcessingFeedback
@@ -495,26 +513,46 @@ class IanTools:
     # ------------------------------------------------------------------
     @staticmethod
     def _angka_bulat_bagus(nilai):
-        """Bulatkan ke 1/2/5 x 10^n terdekat (interval grid/skala)."""
+        """Bulatkan ke 1/2/5 x 10^n terdekat secara logaritmik
+        (interval grid/skala; mis. 1125 -> 1000, 800 -> 1000)."""
         if nilai <= 0:
             return 1000.0
         pangkat = math.floor(math.log10(nilai))
-        dasar = nilai / (10 ** pangkat)
-        for kandidat in (1, 2, 5, 10):
-            if dasar <= kandidat:
-                return kandidat * (10 ** pangkat)
-        return 10 ** (pangkat + 1)
+        kandidat = [k * (10 ** pangkat) for k in (1, 2, 5, 10)]
+        return float(min(
+            kandidat,
+            key=lambda k: abs(math.log10(k / nilai)),
+        ))
 
-    def _tambah_legenda(self, layout, item_peta, x, y, lebar, tinggi):
+    def _tambah_legenda(self, layout, item_peta, x, y, lebar, tinggi,
+                        judul="Legenda", bingkai=True, serif=False):
         """Legenda otomatis dari layer tree project, terhubung ke peta.
 
         Item benar-benar ditambahkan ke layout, model auto-update
         dinyalakan dan legenda di-refresh agar isinya tidak kosong.
         """
         legenda = QgsLayoutItemLegend(layout)
-        legenda.setTitle("Legenda")
+        legenda.setTitle(judul)
         legenda.setLinkedMap(item_peta)
-        legenda.setFrameEnabled(True)
+        legenda.setFrameEnabled(bingkai)
+        if not bingkai:
+            try:
+                legenda.setBackgroundEnabled(False)
+            except Exception:
+                pass
+        if serif:
+            # Font serif seperti template peta formal; API style font
+            # legenda beda antar versi, jadi semua defensif.
+            for nama_gaya in ("Title", "Group", "Subgroup",
+                              "SymbolLabel"):
+                gaya = getattr(QgsLayoutItemLegend, nama_gaya, None)
+                if gaya is None:
+                    continue
+                try:
+                    font = QFont("Times New Roman", 10)
+                    legenda.setStyleFont(gaya, font)
+                except Exception:
+                    pass
         try:
             legenda.setAutoUpdateModel(True)
         except Exception:
@@ -543,14 +581,17 @@ class IanTools:
             QgsLayoutSize(lebar, tinggi, QgsUnitTypes.LayoutMillimeters))
         return legenda
 
-    def _tambah_inset(self, layout, item_peta, extent, x, y, lebar, tinggi):
-        """Peta inset extent 3x lebih luas + kotak overview peta utama."""
+    def _tambah_inset(self, layout, item_peta, extent, x, y, lebar, tinggi,
+                      faktor=3.0, kotak_merah=False,
+                      grid_geografis=False):
+        """Peta inset extent `faktor`x lebih luas + kotak overview
+        peta utama (merah bila kotak_merah, seperti insert peta)."""
         pusat = extent.center()
         extent_inset = QgsRectangle(
-            pusat.x() - extent.width() * 1.5,
-            pusat.y() - extent.height() * 1.5,
-            pusat.x() + extent.width() * 1.5,
-            pusat.y() + extent.height() * 1.5,
+            pusat.x() - extent.width() * faktor / 2.0,
+            pusat.y() - extent.height() * faktor / 2.0,
+            pusat.x() + extent.width() * faktor / 2.0,
+            pusat.y() + extent.height() * faktor / 2.0,
         )
         inset = QgsLayoutItemMap(layout)
         inset.setRect(x, y, lebar, tinggi)
@@ -571,23 +612,67 @@ class IanTools:
                     overview.setEnabled(True)
                 except Exception:
                     pass
+                if kotak_merah and QgsFillSymbol is not None:
+                    try:
+                        simbol = QgsFillSymbol.createSimple({
+                            "color": "255,0,0,0",
+                            "outline_color": "255,0,0",
+                            "outline_width": "0.8",
+                        })
+                        overview.setFrameSymbol(simbol)
+                    except Exception:
+                        pass
                 inset.overviews().addOverview(overview)
+            except Exception:
+                pass
+        if grid_geografis and QgsLayoutItemMapGrid is not None:
+            # Grid bujur/lintang kecil di tepi insert, seperti contoh.
+            try:
+                lebar_derajat = extent_inset.width()
+                if lebar_derajat > 360:  # extent meter, kira-kira derajat
+                    lebar_derajat = lebar_derajat / 111320.0
+                interval = self._interval_derajat_bagus(
+                    lebar_derajat / 6.0)
+                grid = QgsLayoutItemMapGrid("Grid insert", inset)
+                grid.setEnabled(True)
+                grid.setCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+                grid.setIntervalX(interval)
+                grid.setIntervalY(interval)
+                grid.setAnnotationEnabled(True)
+                grid.setAnnotationPrecision(1)
+                fmt = self._enum_grid(
+                    "DecimalWithSuffix", "Decimal")
+                if fmt is not None:
+                    self._panggil_aman(grid, "setAnnotationFormat", fmt)
+                gaya = self._enum_grid("FrameAnnotationsOnly")
+                if gaya is not None:
+                    self._panggil_aman(grid, "setStyle", gaya)
+                font = QFont("Times New Roman", 6)
+                self._panggil_aman(grid, "setAnnotationFont", font)
+                inset.grids().addGrid(grid)
             except Exception:
                 pass
         return inset
 
     def _tambah_skala_batang(self, layout, item_peta, extent, x, y,
-                             pembagi=20.0):
-        """Skala batang 4 segmen; panjang segmen mengikuti lebar extent
-        (dibulatkan 1/2/5 x 10^n) agar label angka tidak bertumpuk."""
+                             pembagi=20.0, segmen=4, gaya="Single Box",
+                             satuan_per_segmen=None):
+        """Skala batang; panjang segmen mengikuti lebar extent
+        (dibulatkan 1/2/5 x 10^n) agar label angka tidak bertumpuk,
+        atau satuan_per_segmen eksplisit bila diberikan."""
         skala = QgsLayoutItemScaleBar(layout)
-        skala.setStyle("Single Box")
+        try:
+            skala.setStyle(gaya)
+        except Exception:
+            skala.setStyle("Single Box")
         skala.setLinkedMap(item_peta)
         skala.setUnits(QgsUnitTypes.DistanceMeters)
-        skala.setNumberOfSegments(4)
+        skala.setNumberOfSegments(segmen)
         skala.setNumberOfSegmentsLeft(0)
         skala.setUnitsPerSegment(
-            self._angka_bulat_bagus(extent.width() / pembagi))
+            satuan_per_segmen
+            if satuan_per_segmen
+            else self._angka_bulat_bagus(extent.width() / pembagi))
         skala.setUnitLabel("m")
         try:
             font = skala.font()
@@ -699,18 +784,105 @@ class IanTools:
             "export PDF/gambar.".format(nama))
 
     # ------------------------------------------------------------------
-    # 5. Buat layout peta formal A3 dari layer project
+    # 5. Buat layout peta formal A3 (template peta topografi)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _panggil_aman(obj, nama_metode, *args):
+        """Panggil metode API QGIS bila ada; kegagalan tidak fatal.
+
+        API grid/layout beda antar versi QGIS, jadi fitur kosmetik
+        (arah anotasi, gaya frame, dst.) tidak boleh membatalkan
+        layout yang sudah jadi.
+        """
+        metode = getattr(obj, nama_metode, None)
+        if metode is None:
+            return False
+        try:
+            metode(*args)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _enum_grid(*nama_kandidat):
+        """Cari nilai enum QgsLayoutItemMapGrid dari beberapa nama.
+
+        QGIS lama mengekspos enum datar (QgsLayoutItemMapGrid.Decimal),
+        QGIS baru sebagian scoped (…AnnotationFormat.Decimal). Coba
+        keduanya untuk tiap kandidat nama.
+        """
+        if QgsLayoutItemMapGrid is None:
+            return None
+        grup_enum = (
+            "AnnotationFormat", "AnnotationPosition",
+            "AnnotationDirection", "AnnotationDisplay", "Border",
+            "GridStyle", "FrameStyle",
+        )
+        for nama in nama_kandidat:
+            nilai = getattr(QgsLayoutItemMapGrid, nama, None)
+            if nilai is not None:
+                return nilai
+            for grup in grup_enum:
+                kelas = getattr(QgsLayoutItemMapGrid, grup, None)
+                if kelas is not None:
+                    nilai = getattr(kelas, nama, None)
+                    if nilai is not None:
+                        return nilai
+        return None
+
+    @staticmethod
+    def _interval_derajat_bagus(target_derajat):
+        """Interval grid geografis bulat (derajat) terdekat target."""
+        kandidat = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0)
+        if target_derajat <= 0:
+            return 0.5
+        return min(
+            kandidat,
+            key=lambda k: abs(math.log10(k / target_derajat)),
+        )
+
+    @staticmethod
+    def _interval_dms_bagus(target_detik):
+        """Interval grid DMS bulat (detik busur) terdekat target.
+
+        36 detik = 0,01 derajat, seperti contoh (105°0'36"E dst.).
+        """
+        kandidat = (1, 2, 5, 10, 15, 20, 30, 36, 60, 120, 180, 300,
+                    600, 900, 1800, 3600)
+        if target_detik <= 0:
+            return 36.0
+        return float(min(
+            kandidat,
+            key=lambda k: abs(math.log10(k / target_detik)),
+        ))
+
+    @staticmethod
+    def _skala_bagus(skala_mentah):
+        """Bulatkan skala peta ke 1/2/2,5/5 x 10^n di atas mentah,
+        agar seluruh extent tetap masuk frame (mis. 25.000)."""
+        if skala_mentah <= 0:
+            return 25000.0
+        pangkat = math.floor(math.log10(skala_mentah))
+        dasar = skala_mentah / (10 ** pangkat)
+        for kandidat in (1, 2, 2.5, 5, 10):
+            if dasar <= kandidat:
+                return kandidat * (10 ** pangkat)
+        return 10 ** (pangkat + 1)
+
     def _label_layout(self, layout, teks, x, y, ukuran=10, tebal=False,
-                      lebar=None, rata_tengah=False):
+                      lebar=None, rata_tengah=False, serif=False,
+                      tinggi=None):
         item = QgsLayoutItemLabel(layout)
         item.setText(teks)
         font = item.font()
-        font.setPointSize(ukuran)
+        if serif:
+            font.setFamily("Times New Roman")
+        font.setPointSizeF(ukuran)
         font.setBold(tebal)
         item.setFont(font)
         if rata_tengah:
             item.setHAlign(Qt.AlignCenter)
+        self._panggil_aman(item, "setVAlign", Qt.AlignTop)
         layout.addLayoutItem(item)
         if lebar:
             item.attemptResize(
@@ -718,15 +890,176 @@ class IanTools:
             )
         item.adjustSizeToText()
         if lebar:
-            # Lebar tetap panel, tinggi mengikuti teks
-            tinggi = item.sizeWithUnits().height()
+            # Lebar tetap panel, tinggi mengikuti teks (atau eksplisit)
+            tinggi_akhir = (
+                tinggi if tinggi is not None
+                else item.sizeWithUnits().height()
+            )
             item.attemptResize(
-                QgsLayoutSize(lebar, tinggi, QgsUnitTypes.LayoutMillimeters)
+                QgsLayoutSize(
+                    lebar, tinggi_akhir,
+                    QgsUnitTypes.LayoutMillimeters)
             )
         item.attemptMove(
             QgsLayoutPoint(x, y, QgsUnitTypes.LayoutMillimeters)
         )
         return item
+
+    def _kotak_panel(self, layout, x, y, lebar, tinggi, teks="",
+                     ukuran=8):
+        """Kotak berbingkai (panel/placeholder logo) dari label."""
+        item = self._label_layout(
+            layout, teks, x, y, ukuran=ukuran, lebar=lebar,
+            rata_tengah=True, serif=True, tinggi=tinggi,
+        )
+        item.setFrameEnabled(True)
+        self._panggil_aman(item, "setFrameStrokeColor", QColor(0, 0, 0))
+        self._panggil_aman(item, "setBackgroundEnabled", True)
+        self._panggil_aman(
+            item, "setBackgroundColor", QColor(255, 255, 255))
+        if teks:
+            self._panggil_aman(item, "setVAlign", Qt.AlignVCenter)
+            self._panggil_aman(
+                item, "setFontColor", QColor(120, 120, 120))
+        return item
+
+    def _tambah_panah_utara(self, layout, x, y, lebar, tinggi):
+        """Panah utara: SVG bawaan QGIS bila ketemu, teks bila tidak."""
+        if QgsLayoutItemPicture is not None:
+            try:
+                akar = os.path.join(
+                    QgsApplication.pkgDataPath(), "svg", "north_arrows")
+                berkas = []
+                if os.path.isdir(akar):
+                    berkas = sorted(
+                        os.path.join(akar, nama)
+                        for nama in os.listdir(akar)
+                        if nama.lower().endswith((".svg", ".png"))
+                    )
+                if berkas:
+                    # Utamakan varian sederhana bila ada namanya
+                    pilihan = berkas[0]
+                    for kandidat in berkas:
+                        if "04" in os.path.basename(kandidat):
+                            pilihan = kandidat
+                            break
+                    gambar = QgsLayoutItemPicture(layout)
+                    gambar.setPicturePath(pilihan)
+                    layout.addLayoutItem(gambar)
+                    gambar.attemptMove(QgsLayoutPoint(
+                        x, y, QgsUnitTypes.LayoutMillimeters))
+                    gambar.attemptResize(QgsLayoutSize(
+                        lebar, tinggi, QgsUnitTypes.LayoutMillimeters))
+                    return True
+            except Exception:
+                pass
+        self._label_layout(
+            layout, "N\n^\nW  +  E\nv\nS", x, y, ukuran=9,
+            lebar=lebar, rata_tengah=True, serif=True, tinggi=tinggi,
+        )
+        return False
+
+    def _atur_anotasi_grid(self, grid, posisi, ukuran_font):
+        """Posisi/arah anotasi grid: atas-bawah horizontal,
+        kiri-kanan vertikal (seperti contoh), semua sisi tampil."""
+        font = QFont("Times New Roman", ukuran_font)
+        self._panggil_aman(grid, "setAnnotationFont", font)
+        self._panggil_aman(grid, "setAnnotationFrameDistance", 1.2)
+        nilai_posisi = self._enum_grid(posisi)
+        horizontal = self._enum_grid("Horizontal")
+        vertikal = self._enum_grid("Vertical")
+        tampil = self._enum_grid("ShowAll")
+        for sisi, arah in (("Top", horizontal), ("Bottom", horizontal),
+                           ("Left", vertikal), ("Right", vertikal)):
+            nilai_sisi = self._enum_grid(sisi)
+            if nilai_sisi is None:
+                continue
+            if nilai_posisi is not None:
+                self._panggil_aman(
+                    grid, "setAnnotationPosition",
+                    nilai_posisi, nilai_sisi)
+            if arah is not None:
+                self._panggil_aman(
+                    grid, "setAnnotationDirection", arah, nilai_sisi)
+            if tampil is not None:
+                self._panggil_aman(
+                    grid, "setAnnotationDisplay", tampil, nilai_sisi)
+
+    def _tambah_grid_ganda(self, item_peta, crs_utm, interval_m,
+                           interval_detik):
+        """Grid ganda contoh: garis + angka UTM meter di dalam tepi,
+        anotasi geografis DMS di luar tepi dengan tick frame."""
+        if QgsLayoutItemMapGrid is None:
+            return "Grid tidak tersedia di versi QGIS ini."
+        catatan = []
+        # --- Grid UTM: garis dalam peta + angka meter ---
+        try:
+            grid_utm = QgsLayoutItemMapGrid("Grid UTM", item_peta)
+            grid_utm.setEnabled(True)
+            if crs_utm is not None and crs_utm.isValid():
+                grid_utm.setCrs(crs_utm)
+            grid_utm.setIntervalX(interval_m)
+            grid_utm.setIntervalY(interval_m)
+            grid_utm.setAnnotationEnabled(True)
+            grid_utm.setAnnotationPrecision(0)
+            fmt = self._enum_grid("Decimal")
+            if fmt is not None:
+                self._panggil_aman(
+                    grid_utm, "setAnnotationFormat", fmt)
+            gaya = self._enum_grid("Solid")
+            if gaya is not None:
+                self._panggil_aman(grid_utm, "setStyle", gaya)
+            self._panggil_aman(grid_utm, "setGridLineWidth", 0.15)
+            self._panggil_aman(
+                grid_utm, "setGridLineColor", QColor(0, 0, 0))
+            frame = self._enum_grid("LineBorder")
+            if frame is not None:
+                self._panggil_aman(grid_utm, "setFrameStyle", frame)
+            self._atur_anotasi_grid(
+                grid_utm, "InsideMapFrame", 8)
+            item_peta.grids().addGrid(grid_utm)
+            catatan.append(
+                "grid UTM interval {:.0f} m".format(interval_m))
+        except Exception:
+            catatan.append("grid UTM gagal ditambahkan")
+        # --- Grid geografis: anotasi DMS di luar, tick saja ---
+        try:
+            interval_derajat = interval_detik / 3600.0
+            grid_geo = QgsLayoutItemMapGrid(
+                "Grid geografis", item_peta)
+            grid_geo.setEnabled(True)
+            grid_geo.setCrs(
+                QgsCoordinateReferenceSystem("EPSG:4326"))
+            grid_geo.setIntervalX(interval_derajat)
+            grid_geo.setIntervalY(interval_derajat)
+            grid_geo.setAnnotationEnabled(True)
+            grid_geo.setAnnotationPrecision(0)
+            fmt = self._enum_grid(
+                "DegreeMinuteSecondSuffix",
+                "DegreeMinuteSecondWithSuffix",
+                "DegreeMinuteSecond",
+                "DegreeMinute",
+            )
+            if fmt is not None:
+                self._panggil_aman(
+                    grid_geo, "setAnnotationFormat", fmt)
+            gaya = self._enum_grid("FrameAnnotationsOnly")
+            if gaya is not None:
+                self._panggil_aman(grid_geo, "setStyle", gaya)
+            frame = self._enum_grid(
+                "ExteriorTicks", "InteriorExteriorTicks")
+            if frame is not None:
+                self._panggil_aman(grid_geo, "setFrameStyle", frame)
+            self._panggil_aman(grid_geo, "setTickLength", 2.0)
+            self._atur_anotasi_grid(
+                grid_geo, "OutsideMapFrame", 8)
+            item_peta.grids().addGrid(grid_geo)
+            catatan.append(
+                "grid geografis DMS interval {:.0f} detik".format(
+                    interval_detik))
+        except Exception:
+            catatan.append("grid geografis gagal ditambahkan")
+        return ", ".join(catatan)
 
     def buat_layout_formal(self):
         try:
@@ -752,37 +1085,135 @@ class IanTools:
             )
             return
 
-        # --- Judul: dari judul project / layer aktif, bisa diedit ---
+        # --- CRS peta: canvas, fallback CRS project ---
+        canvas = self.iface.mapCanvas()
+        crs_peta = None
+        if canvas is not None:
+            try:
+                crs_peta = canvas.mapSettings().destinationCrs()
+            except Exception:
+                crs_peta = None
+        if crs_peta is None or not crs_peta.isValid():
+            crs_peta = project.crs()
+
+        # --- Judul multi-baris + footer institusi, bisa diedit ---
         layer_aktif = self.iface.activeLayer()
-        judul_awal = project.title() or (
-            "PETA {}".format(layer_aktif.name().upper())
-            if layer_aktif is not None
-            else "PETA LOKASI"
-        )
-        judul, ok = QInputDialog.getText(
+        if project.title():
+            judul_awal = project.title()
+        elif layer_aktif is not None:
+            judul_awal = (
+                "PETA {}\nLOKASI / DAERAH\n"
+                "KABUPATEN ... PROVINSI ...".format(
+                    layer_aktif.name().upper())
+            )
+        else:
+            judul_awal = (
+                "PETA TOPOGRAFI\nLOKASI / DAERAH\n"
+                "KABUPATEN ... PROVINSI ..."
+            )
+        judul, ok = QInputDialog.getMultiLineText(
             self.iface.mainWindow(),
             "IanTools — Layout Peta Formal",
-            "Judul peta:",
-            text=judul_awal,
+            "Judul peta (satu baris per baris judul):",
+            judul_awal,
         )
         if not ok:
             return  # user batal
         judul = judul.strip() or judul_awal
 
+        tahun = datetime.date.today().year
+        footer_awal = (
+            "MATA KULIAH TEKNIK EKSPLORASI\n"
+            "PROGRAM STUDI TEKNIK PERTAMBANGAN\n"
+            "INSTITUT TEKNOLOGI SUMATERA\n"
+            "{}".format(tahun)
+        )
+        footer, ok = QInputDialog.getMultiLineText(
+            self.iface.mainWindow(),
+            "IanTools — Layout Peta Formal",
+            "Footer institusi (mata kuliah/prodi/institusi/tahun):",
+            footer_awal,
+        )
+        if not ok or not footer.strip():
+            footer = footer_awal  # batal footer = pakai bawaan
+        else:
+            footer = footer.strip()
+
         # --- Extent peta utama: canvas, fallback gabungan layer ---
-        canvas = self.iface.mapCanvas()
         extent = canvas.extent() if canvas is not None else QgsRectangle()
         if extent.isEmpty() or extent.width() <= 0:
             extent = QgsRectangle()
             for layer in layers:
-                if layer.extent() and not layer.extent().isEmpty():
-                    extent.combineExtentWith(layer.extent())
+                ext_layer = layer.extent()
+                if ext_layer is None or ext_layer.isEmpty():
+                    continue
+                try:
+                    if (crs_peta is not None and crs_peta.isValid()
+                            and layer.crs() != crs_peta):
+                        transform = QgsCoordinateTransform(
+                            layer.crs(), crs_peta, project)
+                        ext_layer = transform.transformBoundingBox(
+                            ext_layer)
+                except Exception:
+                    pass
+                extent.combineExtentWith(ext_layer)
         if extent.isEmpty() or extent.width() <= 0:
             self._tulis_output(
                 "Extent layer kosong/tidak valid, layout tidak dibuat. "
                 "Cek CRS dan data layer-nya dulu."
             )
             return
+
+        # --- Zona UTM: dari CRS peta bila UTM, else centroid ---
+        zona_teks = None
+        crs_utm = None
+        authid = ""
+        if crs_peta is not None and crs_peta.isValid():
+            authid = crs_peta.authid() or ""
+        cocok = re.match(r"EPSG:(326|327)(\d{2})$", authid)
+        if cocok:
+            zona_teks = "{}{}".format(
+                int(cocok.group(2)),
+                "N" if cocok.group(1) == "326" else "S",
+            )
+            crs_utm = crs_peta
+        else:
+            try:
+                pusat = extent.center()
+                if (crs_peta is not None and crs_peta.isValid()
+                        and authid != "EPSG:4326"):
+                    transform = QgsCoordinateTransform(
+                        crs_peta,
+                        QgsCoordinateReferenceSystem("EPSG:4326"),
+                        project,
+                    )
+                    pusat = transform.transform(pusat)
+                lon, lat = pusat.x(), pusat.y()
+                if -180 <= lon <= 180 and -90 <= lat <= 90:
+                    zona = int((lon + 180) // 6) + 1
+                    belahan = "N" if lat >= 0 else "S"
+                    zona_teks = "{}{}".format(zona, belahan)
+                    crs_utm = QgsCoordinateReferenceSystem(
+                        "EPSG:{}{:02d}".format(
+                            326 if lat >= 0 else 327, zona))
+            except Exception:
+                zona_teks = None
+        if zona_teks is None:
+            zona_teks = "— (cek CRS peta)"
+            crs_utm = crs_peta
+
+        # --- Ukuran extent dalam meter (untuk skala + interval) ---
+        if authid == "EPSG:4326" or (
+                crs_peta is not None
+                and crs_peta.isValid()
+                and crs_peta.isGeographic()):
+            lat_tengah = extent.center().y()
+            lebar_m = (extent.width() * 111320.0
+                       * max(0.1, math.cos(math.radians(lat_tengah))))
+            tinggi_m = extent.height() * 110540.0
+        else:
+            lebar_m = extent.width()
+            tinggi_m = extent.height()
 
         # --- Halaman A3 landscape (420 x 297 mm) ---
         manager = project.layoutManager()
@@ -801,19 +1232,33 @@ class IanTools:
             QgsLayoutSize(420, 297, QgsUnitTypes.LayoutMillimeters)
         )
 
-        # Geometri halaman: margin 10 mm, panel kanan selebar 85 mm
-        margin = 10.0
-        panel_x = 325.0
-        panel_lebar = 85.0
-        peta_x, peta_y = margin, margin
-        peta_lebar = panel_x - margin - 5.0   # 310 mm
-        peta_tinggi = 297.0 - 2 * margin      # 277 mm
+        # Geometri meniru contoh: panel peta kiri besar, panel kanan
+        # sempit, keduanya berbingkai dengan margin halaman 8 mm.
+        panel_kiri_x, panel_kiri_y = 8.0, 8.0
+        panel_kiri_lebar, panel_tinggi = 292.0, 281.0
+        panel_x = 306.0
+        panel_lebar = 106.0
+        isi_x = panel_x + 6.0          # teks panel kanan
+        isi_lebar = panel_lebar - 12.0
+        # Frame peta disisakan ruang anotasi DMS di luar tepi
+        peta_x, peta_y = 27.0, 25.0
+        peta_lebar, peta_tinggi = 254.0, 246.0
 
-        # --- Peta utama + grid koordinat ---
+        self._kotak_panel(
+            layout, panel_kiri_x, panel_kiri_y,
+            panel_kiri_lebar, panel_tinggi)
+        self._kotak_panel(
+            layout, panel_x, panel_kiri_y, panel_lebar, panel_tinggi)
+
+        # --- Peta utama ---
         item_peta = QgsLayoutItemMap(layout)
         item_peta.setRect(peta_x, peta_y, peta_lebar, peta_tinggi)
+        if crs_peta is not None and crs_peta.isValid():
+            self._panggil_aman(item_peta, "setCrs", crs_peta)
         item_peta.setExtent(extent)
         item_peta.setFrameEnabled(True)
+        self._panggil_aman(
+            item_peta, "setFrameStrokeColor", QColor(0, 0, 0))
         layout.addLayoutItem(item_peta)
         item_peta.attemptMove(
             QgsLayoutPoint(peta_x, peta_y, QgsUnitTypes.LayoutMillimeters)
@@ -824,82 +1269,153 @@ class IanTools:
             )
         )
 
-        interval = self._angka_bulat_bagus(extent.width() / 5.0)
-        if QgsLayoutItemMapGrid is not None:
+        # Skala angka bulat seperti contoh (Skala : 25,000); extent
+        # efektif memperhitungkan rasio frame peta.
+        rasio_frame = peta_lebar / peta_tinggi
+        lebar_efektif_m = max(lebar_m, tinggi_m * rasio_frame)
+        skala = self._skala_bagus(
+            lebar_efektif_m / (peta_lebar / 1000.0))
+        if self._panggil_aman(item_peta, "setScale", skala):
             try:
-                grid = QgsLayoutItemMapGrid("Grid koordinat", item_peta)
-                grid.setEnabled(True)
-                grid.setIntervalX(interval)
-                grid.setIntervalY(interval)
-                grid.setAnnotationEnabled(True)
-                grid.setAnnotationPrecision(0)
-                item_peta.grids().addGrid(grid)
+                skala_aktual = item_peta.scale()
+                if skala_aktual and skala_aktual > 0:
+                    skala = skala_aktual
             except Exception:
-                pass  # grid gagal bukan alasan layout batal
+                pass
 
-        # --- Panel kanan: judul ---
-        y = margin
-        item_judul = self._label_layout(
-            layout, judul, panel_x, y, ukuran=16, tebal=True,
-            lebar=panel_lebar, rata_tengah=True,
-        )
-        y += item_judul.sizeWithUnits().height() + 4
+        # --- Grid ganda UTM + geografis DMS ---
+        interval_m = self._angka_bulat_bagus(lebar_efektif_m / 4.0)
+        lebar_derajat = lebar_efektif_m / 111320.0
+        interval_detik = self._interval_dms_bagus(
+            lebar_derajat * 3600.0 / 4.5)
+        catatan_grid = self._tambah_grid_ganda(
+            item_peta, crs_utm, interval_m, interval_detik)
 
-        # --- Panah utara + skala batang ---
-        item_utara = self._label_layout(
-            layout, "U\n^", panel_x, y, ukuran=16, tebal=True,
-            lebar=20, rata_tengah=True,
-        )
-        self._tambah_skala_batang(
-            layout, item_peta, extent, panel_x + 22, y + 8,
-            pembagi=25.0)
-        y += max(item_utara.sizeWithUnits().height(), 18) + 4
-
-        # --- Legenda otomatis (helper: addLayoutItem + auto-update
-        # model + refresh, ukuran dikunci sesudah refresh) ---
-        legenda_tinggi = 95.0
-        self._tambah_legenda(layout, item_peta, panel_x, y,
-                             panel_lebar, legenda_tinggi)
-        y += legenda_tinggi + 5
-
-        # --- Peta inset (extent 3x lebih luas) ---
+        # --- Panel kanan: judul multi-baris ---
+        baris_judul = [b for b in judul.splitlines() if b.strip()]
+        y = 13.0
         self._label_layout(
-            layout, "Peta Inset", panel_x, y, ukuran=10, tebal=True,
-            lebar=panel_lebar, rata_tengah=True,
+            layout, baris_judul[0], isi_x, y, ukuran=16,
+            lebar=isi_lebar, rata_tengah=True, serif=True, tinggi=8,
         )
-        y += 7
-        inset_tinggi = 55.0
-        # Helper inset: addLayoutItem + overview di-enable eksplisit
-        self._tambah_inset(layout, item_peta, extent, panel_x, y,
-                           panel_lebar, inset_tinggi)
+        y += 8
+        if len(baris_judul) > 1:
+            sisa = "\n".join(baris_judul[1:])
+            tinggi_sisa = 5.5 * (len(baris_judul) - 1)
+            self._label_layout(
+                layout, sisa, isi_x, y, ukuran=11.5,
+                lebar=isi_lebar, rata_tengah=True, serif=True,
+                tinggi=tinggi_sisa,
+            )
+            y += tinggi_sisa
+        y += 3
+
+        # --- Panah utara ---
+        self._tambah_panah_utara(
+            layout, panel_x + panel_lebar / 2.0 - 9, y, 18, 16)
+        y += 20  # ruang label skala batang di atas batangnya
+
+        # --- Skala batang 2 segmen + skala angka ---
+        segmen_m = self._angka_bulat_bagus(0.032 * skala)
+        lebar_batang_mm = segmen_m / skala * 1000.0 * 2
+        batang_x = panel_x + (panel_lebar - lebar_batang_mm) / 2.0
+        self._tambah_skala_batang(
+            layout, item_peta, extent, batang_x, y,
+            segmen=2, gaya="Line Ticks Middle",
+            satuan_per_segmen=segmen_m)
+        y += 9
+        skala_teks = "{:,}".format(int(round(skala))).replace(
+            ",", ".")
+        self._label_layout(
+            layout, "Skala : {}".format(skala_teks),
+            isi_x, y, ukuran=10.5, lebar=isi_lebar,
+            rata_tengah=True, serif=True, tinggi=6,
+        )
+        y += 10
+
+        # --- Sistem referensi koordinat ---
+        self._label_layout(
+            layout, "SISTEM REFERENSI KOORDINAT",
+            isi_x, y, ukuran=12, lebar=isi_lebar, serif=True,
+            tinggi=7,
+        )
+        y += 8
+        teks_referensi = (
+            "Datum : WGS-1984\n"
+            "Proyeksi : Universal Transverse Mercator\n"
+            "Zona : {}\n"
+            "Sistem Grid : Sistem Koordinat Geografis dan UTM"
+        ).format(zona_teks)
+        self._label_layout(
+            layout, teks_referensi, isi_x, y, ukuran=8.5,
+            lebar=isi_lebar, serif=True, tinggi=20,
+        )
+        y += 24
+
+        # --- Legenda otomatis ---
+        self._label_layout(
+            layout, "LEGENDA", isi_x, y, ukuran=12,
+            lebar=isi_lebar, serif=True, tinggi=7,
+        )
+        y += 8
+        legenda_tinggi = 58.0
+        self._tambah_legenda(
+            layout, item_peta, isi_x, y, isi_lebar, legenda_tinggi,
+            judul="", bingkai=False, serif=True)
+        y += legenda_tinggi + 4
+
+        # --- Insert peta: overview kotak merah, extent jauh lebih
+        # luas seperti contoh (wilayah sekitar lokasi) ---
+        self._label_layout(
+            layout, "INSERT PETA", isi_x, y, ukuran=12,
+            lebar=isi_lebar, serif=True, tinggi=7,
+        )
+        y += 8
+        inset_tinggi = 42.0
+        self._tambah_inset(
+            layout, item_peta, extent,
+            isi_x + 5, y, isi_lebar - 10, inset_tinggi,
+            faktor=8.0, kotak_merah=True, grid_geografis=True)
         y += inset_tinggi + 5
 
-        # --- Kotak pengesahan ---
-        tanggal = datetime.date.today().strftime("%d-%m-%Y")
-        teks_pengesahan = (
-            "PENGESAHAN\n"
-            "------------------------------\n"
-            "Digambar  : ............  {}\n"
-            "Diperiksa : ............  {}\n"
-            "Disetujui : ............  {}".format(
-                tanggal, tanggal, tanggal
-            )
+        # --- Footer institusi + placeholder logo, menempel bawah
+        # panel seperti contoh ---
+        baris_footer = [b for b in footer.splitlines() if b.strip()]
+        tinggi_footer = 5.2 * len(baris_footer)
+        tinggi_logo = 18.0
+        logo_y = panel_kiri_y + panel_tinggi - 4 - tinggi_logo
+        footer_y = max(y, logo_y - 3 - tinggi_footer)
+        self._label_layout(
+            layout, "\n".join(baris_footer), isi_x, footer_y,
+            ukuran=10.5, lebar=isi_lebar, rata_tengah=True,
+            serif=True, tinggi=tinggi_footer,
         )
-        item_sah = self._label_layout(
-            layout, teks_pengesahan, panel_x, y, ukuran=9,
-            lebar=panel_lebar,
-        )
-        item_sah.setFrameEnabled(True)
+        y = logo_y
+        lebar_logo = (isi_lebar - 6) / 2.0
+        self._kotak_panel(
+            layout, isi_x, y, lebar_logo, tinggi_logo, teks="LOGO")
+        self._kotak_panel(
+            layout, isi_x + lebar_logo + 6, y, lebar_logo,
+            tinggi_logo, teks="LOGO")
 
         manager.addLayout(layout)
         self.iface.openLayoutDesigner(layout)
 
         self._tulis_output(
-            "Layout peta formal '{}' (A3 landscape) dibuat dari {} layer.\n"
+            "Layout peta formal '{}' (A3 landscape) dibuat meniru "
+            "template peta topografi dari {} layer.\n"
             "Judul: {}\n"
-            "Grid koordinat interval {:.0f} m. Rapikan legenda, inset, "
-            "dan kotak pengesahan di Layout Designer sebelum export "
-            "PDF/gambar.".format(nama, len(layers), judul, interval)
+            "Skala 1:{}; zona {}; {}.\n"
+            "Insert peta menampilkan layer project yang sama pada "
+            "extent 8x lebih luas dengan kotak merah posisi peta "
+            "utama — tambahkan layer basemap bila ingin seperti "
+            "contoh. Kotak LOGO adalah placeholder, ganti dengan "
+            "logo asli di Layout Designer. Cek visual grid DMS, "
+            "legenda, dan panah utara sebelum export PDF/gambar."
+            .format(
+                nama, len(layers),
+                " / ".join(baris_judul), skala_teks, zona_teks,
+                catatan_grid)
         )
 
 
