@@ -18,7 +18,8 @@ Fitur (dock panel + menu + toolbar):
 6. Zona UTM             : zona UTM + EPSG dari centroid layer aktif.
 7. Kontur + Van Zuidam  : kontur DEM + kelas lereng Van Zuidam.
 8. Analisis DAS         : watershed dari DEM (butuh GRASS/SAGA).
-9. Sayatan A-A'         : penampang korelasi bor sepanjang garis sayatan.
+9. Sayatan A-A'         : penampang korelasi bor berwarna menyambung
+                          antar bor + kolom log bor + legenda litologi.
 10. Geostatistik dasar  : statistik + variogram eksperimental isotropik.
 """
 
@@ -1061,103 +1062,285 @@ class IanTools:
             z -= tebal
         return hasil
 
-    def _gambar_sayatan(self, daftar, path):
-        palet = ["#c9a227", "#7a4a21", "#4e79a7", "#59a14f", "#e15759",
-                 "#b07aa1", "#f28e2b", "#76b7b2", "#9c755f", "#bab0ac"]
-        lito_warna = {}
+    # Warna tetap per nama litologi (keyword dicocokkan lowercase).
+    _WARNA_LITOLOGI = [
+        (("batubara", "coal"), "#111111"),
+        (("limonit", "limonite"), "#b5651d"),
+        (("saprolit", "saprolite"), "#e3c878"),
+        (("bedrock", "batuan dasar", "basement"), "#8d8d8d"),
+        (("sandstone", "batupasir", "batu pasir"), "#f2d16b"),
+        (("mudstone", "batulumpur", "batu lumpur"), "#4e9b47"),
+        (("siltstone", "batulanau", "batu lanau"), "#7fb069"),
+        (("claystone", "batulempung", "batu lempung", "clay"), "#a67c52"),
+        (("shale", "serpih"), "#5b7c99"),
+        (("laterit", "laterite"), "#c1440e"),
+        (("topsoil", "soil", "tanah"), "#8b5a2b"),
+        (("overburden",), "#d9a441"),
+        (("interburden",), "#b8a88a"),
+        (("waste",), "#999999"),
+        (("ore", "bijih"), "#d97706"),
+    ]
+    _PALET_CADANGAN = ["#4e79a7", "#59a14f", "#e15759", "#b07aa1",
+                       "#f28e2b", "#76b7b2", "#9c755f", "#bab0ac",
+                       "#c9a227", "#7a4a21"]
+
+    def _warna_litologi(self, daftar):
+        """Warna konsisten per litologi: palet nama, fallback berputar."""
+        warna = {}
         for b in daftar:
-            for lito, _t in b["interval"]:
-                if lito not in lito_warna:
-                    lito_warna[lito] = palet[len(lito_warna) % len(palet)]
+            for lito, _tebal in b["interval"]:
+                if lito in warna:
+                    continue
+                nama = lito.strip().lower()
+                cocok = None
+                for keywords, hex_warna in self._WARNA_LITOLOGI:
+                    if any(k in nama for k in keywords):
+                        cocok = hex_warna
+                        break
+                if cocok is None:
+                    cocok = self._PALET_CADANGAN[
+                        len(warna) % len(self._PALET_CADANGAN)]
+                warna[lito] = cocok
+        return warna
+
+    @staticmethod
+    def _unit_korelasi(lap1, lap2):
+        """Satukan urutan interval dua bor jadi unit korelasi bersama.
+
+        Interval dipasangkan per litologi + urutan kemunculan.
+        Unit yang absen di satu bor diberi tebal nol pada elevasi
+        sisipan di bor itu (menipis/pinch-out di titik bor), sehingga
+        batas lapisan bersama menutup tanpa celah putih.
+        Hasil: daftar (litologi, atas1, bawah1, atas2, bawah2).
+        """
+        def berkunci(lap):
+            hitung, hasil = {}, []
+            for lito, atas, bawah in lap:
+                kunci_dasar = lito.strip().lower()
+                hitung[kunci_dasar] = hitung.get(kunci_dasar, 0) + 1
+                hasil.append(((kunci_dasar, hitung[kunci_dasar]),
+                              lito, atas, bawah))
+            return hasil
+
+        kiri, kanan = berkunci(lap1), berkunci(lap2)
+        peta_kiri = {k: (lito, atas, bawah) for k, lito, atas, bawah in kiri}
+        peta_kanan = {k: (lito, atas, bawah)
+                      for k, lito, atas, bawah in kanan}
+        # Gabung urutan: urutan kiri, sisipkan unit kanan yang baru
+        # sesudah tetangga sebelumnya yang sudah ada.
+        urutan = [k for k, _l, _a, _b in kiri]
+        for i, (kunci, _l, _a, _b) in enumerate(kanan):
+            if kunci in urutan:
+                continue
+            posisi = 0
+            for j in range(i - 1, -1, -1):
+                if kanan[j][0] in urutan:
+                    posisi = urutan.index(kanan[j][0]) + 1
+                    break
+            urutan.insert(posisi, kunci)
+
+        def elevasi_sisipan(peta, lap, idx):
+            for j in range(idx - 1, -1, -1):
+                if urutan[j] in peta:
+                    return peta[urutan[j]][2]  # bawah unit di atasnya
+            for j in range(idx + 1, len(urutan)):
+                if urutan[j] in peta:
+                    return peta[urutan[j]][1]  # atas unit di bawahnya
+            return lap[0][1] if lap else 0.0
+
+        hasil = []
+        for idx, kunci in enumerate(urutan):
+            if kunci in peta_kiri:
+                lito, atas1, bawah1 = peta_kiri[kunci]
+            else:
+                lito = peta_kanan[kunci][0]
+                atas1 = bawah1 = elevasi_sisipan(peta_kiri, lap1, idx)
+            if kunci in peta_kanan:
+                _l, atas2, bawah2 = peta_kanan[kunci]
+            else:
+                atas2 = bawah2 = elevasi_sisipan(peta_kanan, lap2, idx)
+            hasil.append((lito, atas1, bawah1, atas2, bawah2))
+        return hasil
+
+    def _gambar_sayatan(self, daftar, path):
+        lito_warna = self._warna_litologi(daftar)
+        x0 = min(b["jarak"] for b in daftar)
+        x1 = max(b["jarak"] for b in daftar)
+        z_atas = max(b["elev"] for b in daftar)
+        z_bawah = min(self._batas_bor(b)[-1][2] for b in daftar)
+        rentang_x = max(x1 - x0, 1.0)
+        rentang_z = max(z_atas - z_bawah, 1.0)
+        # Lebar kolom log bor di sumbu jarak (m).
+        lebar_kolom = rentang_x * 0.012
+        # Perkiraan exaggeration vertikal pada figur 16x7 inci
+        # (area sumbu kira-kira 12,3 x 5,0 inci setelah legenda).
+        exaggeration = (5.0 / rentang_z) / (12.3 / rentang_x)
+        # Skala nominal bila dicetak A3 landscape (area gambar
+        # kira-kira 32 x 13 cm).
+        skala_h = rentang_x * 100.0 / 32.0
+        skala_v = rentang_z * 100.0 / 13.0
+        teks_skala = (
+            "Panjang sayatan: {:.0f} m | Rentang elevasi: {:.0f} m\n"
+            "Skala horizontal kira-kira 1:{:,.0f} | "
+            "Skala vertikal kira-kira 1:{:,.0f} (cetak A3)\n"
+            "Vertical exaggeration kira-kira {:.1f}x"
+        ).format(rentang_x, rentang_z, skala_h, skala_v, exaggeration)
+
         try:
             import matplotlib
             matplotlib.use("Agg")
             import matplotlib.pyplot as plt
-            from matplotlib.patches import Polygon as MplPolygon
-            fig, ax = plt.subplots(figsize=(14, 6))
+            from matplotlib.patches import Patch, Polygon as MplPolygon
+            from matplotlib.patches import Rectangle as MplRectangle
+
+            fig, ax = plt.subplots(figsize=(16, 7))
+
+            # 1) Perlapisan berwarna menyambung antar bor.
             for i in range(len(daftar) - 1):
                 b1, b2 = daftar[i], daftar[i + 1]
-                lap1, lap2 = self._batas_bor(b1), self._batas_bor(b2)
-                for j in range(max(len(lap1), len(lap2))):
-                    a = lap1[j] if j < len(lap1) else lap1[-1]
-                    c = lap2[j] if j < len(lap2) else lap2[-1]
-                    poly = MplPolygon(
-                        [(b1["jarak"], a[1]), (b2["jarak"], c[1]),
-                         (b2["jarak"], c[2]), (b1["jarak"], a[2])],
-                        closed=True, facecolor=lito_warna[a[0]],
-                        edgecolor="black", linewidth=0.5)
-                    ax.add_patch(poly)
+                for lito, atas1, bawah1, atas2, bawah2 in \
+                        self._unit_korelasi(self._batas_bor(b1),
+                                            self._batas_bor(b2)):
+                    ax.add_patch(MplPolygon(
+                        [(b1["jarak"], atas1), (b2["jarak"], atas2),
+                         (b2["jarak"], bawah2), (b1["jarak"], bawah1)],
+                        closed=True, facecolor=lito_warna[lito],
+                        edgecolor="black", linewidth=0.6, zorder=1))
+
+            # 2) Garis permukaan (collar) menyambung antar bor.
+            ax.plot([b["jarak"] for b in daftar],
+                    [b["elev"] for b in daftar],
+                    color="black", linewidth=1.4, zorder=3)
+
+            # 3) Kolom log bor vertikal + label di tiap bor.
             for b in daftar:
-                bawah = self._batas_bor(b)[-1][2]
-                ax.plot([b["jarak"]] * 2, [bawah, b["elev"]], "k-", lw=1)
-                ax.annotate(b["nama"], (b["jarak"], b["elev"]),
-                            textcoords="offset points", xytext=(0, 6),
-                            ha="center", fontsize=9)
+                for lito, z_top, z_bot in self._batas_bor(b):
+                    ax.add_patch(MplRectangle(
+                        (b["jarak"] - lebar_kolom / 2.0, z_bot),
+                        lebar_kolom, z_top - z_bot,
+                        facecolor=lito_warna[lito],
+                        edgecolor="black", linewidth=0.8, zorder=4))
+                    if z_top - z_bot >= rentang_z * 0.05:
+                        ax.annotate(
+                            "{:.1f} m".format(z_top - z_bot),
+                            (b["jarak"] + lebar_kolom, (z_top + z_bot) / 2.0),
+                            fontsize=7, va="center", zorder=5)
+                kedalaman = b["elev"] - self._batas_bor(b)[-1][2]
+                ax.annotate(
+                    "{}\nCollar {:.1f} m".format(b["nama"], b["elev"]),
+                    (b["jarak"], b["elev"]),
+                    textcoords="offset points", xytext=(0, 8),
+                    ha="center", fontsize=9, fontweight="bold", zorder=5)
+                ax.annotate(
+                    "TD {:.1f} m".format(kedalaman),
+                    (b["jarak"], self._batas_bor(b)[-1][2]),
+                    textcoords="offset points", xytext=(0, -14),
+                    ha="center", fontsize=8, zorder=5)
+
+            ax.set_xlim(x0 - rentang_x * 0.04, x1 + rentang_x * 0.04)
+            ax.set_ylim(z_bawah - rentang_z * 0.10,
+                        z_atas + rentang_z * 0.16)
             ax.set_xlabel("Jarak sepanjang sayatan A-A' (m)")
             ax.set_ylabel("Elevasi (m)")
-            ax.set_title("Sayatan A-A' — Korelasi Titik Bor")
-            ax.text(0.0, 1.02, "A", transform=ax.transAxes,
-                    fontsize=14, fontweight="bold")
-            ax.text(1.0, 1.02, "A'", transform=ax.transAxes,
-                    fontsize=14, fontweight="bold", ha="right")
-            from matplotlib.patches import Patch
-            ax.legend(handles=[Patch(color=c, label=l)
-                               for l, c in lito_warna.items()],
-                      loc="best", fontsize=8)
-            ax.grid(True, alpha=0.3)
-            fig.tight_layout()
+            ax.set_title("Penampang Korelasi Bor A-A'",
+                         fontsize=15, fontweight="bold", pad=28)
+            ax.text(0.0, 1.04, "A", transform=ax.transAxes,
+                    fontsize=16, fontweight="bold")
+            ax.text(1.0, 1.04, "A'", transform=ax.transAxes,
+                    fontsize=16, fontweight="bold", ha="right")
+            ax.grid(True, alpha=0.3, zorder=0)
+            ax.legend(
+                handles=[Patch(facecolor=c, edgecolor="black", label=l)
+                         for l, c in lito_warna.items()],
+                title="Legenda Litologi", loc="upper left",
+                bbox_to_anchor=(1.01, 1.0), fontsize=9)
+            fig.text(0.01, 0.01, teks_skala, fontsize=8, va="bottom")
+            fig.tight_layout(rect=(0, 0.06, 0.86, 1.0))
             fig.savefig(path, dpi=200)
             plt.close(fig)
             return "matplotlib"
         except Exception:
             pass
-        # Fallback QImage/QPainter
-        lebar, tinggi = 1600, 800
+
+        # Fallback QImage/QPainter (matplotlib tidak ada).
+        lebar, tinggi = 2000, 1000
         img = QImage(lebar, tinggi, QImage.Format_RGB32)
         img.fill(QColor("white"))
         painter = QPainter(img)
-        x0 = min(b["jarak"] for b in daftar)
-        x1 = max(b["jarak"] for b in daftar)
-        z1 = max(b["elev"] for b in daftar)
-        z0 = min(self._batas_bor(b)[-1][2] for b in daftar)
-        if x1 == x0:
-            x1 = x0 + 1
-        if z1 == z0:
-            z1 = z0 + 1
+        kiri, kanan, atas, bawah = 110, lebar - 340, 130, tinggi - 170
+
         def px(x):
-            return 80 + (x - x0) / (x1 - x0) * (lebar - 160)
+            return kiri + (x - x0) / rentang_x * (kanan - kiri)
+
         def py(z):
-            return 80 + (z1 - z) / (z1 - z0) * (tinggi - 180)
+            return atas + (z_atas - z) / rentang_z * (bawah - atas)
+
+        # Perlapisan menyambung antar bor.
         for i in range(len(daftar) - 1):
             b1, b2 = daftar[i], daftar[i + 1]
-            lap1, lap2 = self._batas_bor(b1), self._batas_bor(b2)
-            for j in range(max(len(lap1), len(lap2))):
-                a = lap1[j] if j < len(lap1) else lap1[-1]
-                c = lap2[j] if j < len(lap2) else lap2[-1]
-                poly = QPolygonF([QPointF(px(b1["jarak"]), py(a[1])),
-                                  QPointF(px(b2["jarak"]), py(c[1])),
-                                  QPointF(px(b2["jarak"]), py(c[2])),
-                                  QPointF(px(b1["jarak"]), py(a[2]))])
-                painter.setBrush(QColor(lito_warna[a[0]]))
+            for lito, atas1, bawah1, atas2, bawah2 in \
+                    self._unit_korelasi(self._batas_bor(b1),
+                                        self._batas_bor(b2)):
+                poly = QPolygonF([
+                    QPointF(px(b1["jarak"]), py(atas1)),
+                    QPointF(px(b2["jarak"]), py(atas2)),
+                    QPointF(px(b2["jarak"]), py(bawah2)),
+                    QPointF(px(b1["jarak"]), py(bawah1))])
+                painter.setBrush(QColor(lito_warna[lito]))
                 painter.setPen(QPen(QColor("black"), 1))
                 painter.drawPolygon(poly)
+
+        # Garis permukaan + kolom log bor + label.
         painter.setPen(QPen(QColor("black"), 2))
-        painter.drawText(80, 40, "A")
-        painter.drawText(lebar - 110, 40, "A'")
-        painter.drawText(80, 65, "Sayatan A-A' - Korelasi Titik Bor")
+        for i in range(len(daftar) - 1):
+            painter.drawLine(
+                int(px(daftar[i]["jarak"])), int(py(daftar[i]["elev"])),
+                int(px(daftar[i + 1]["jarak"])),
+                int(py(daftar[i + 1]["elev"])))
+        lebar_px = max(int(lebar_kolom / rentang_x * (kanan - kiri)), 8)
         for b in daftar:
-            painter.drawText(int(px(b["jarak"])) - 20, int(py(b["elev"])) - 8, b["nama"])
-        y_leg = tinggi - 80
-        x_leg = 80
+            for lito, z_top, z_bot in self._batas_bor(b):
+                painter.setBrush(QColor(lito_warna[lito]))
+                painter.setPen(QPen(QColor("black"), 1))
+                painter.drawRect(
+                    int(px(b["jarak"]) - lebar_px / 2), int(py(z_top)),
+                    lebar_px, max(int(py(z_bot) - py(z_top)), 1))
+            kedalaman = b["elev"] - self._batas_bor(b)[-1][2]
+            painter.setPen(QPen(QColor("black"), 1))
+            painter.drawText(int(px(b["jarak"])) - 30,
+                             int(py(b["elev"])) - 24, b["nama"])
+            painter.drawText(int(px(b["jarak"])) - 45,
+                             int(py(b["elev"])) - 8,
+                             "Collar {:.1f} m".format(b["elev"]))
+            painter.drawText(int(px(b["jarak"])) - 30,
+                             int(py(self._batas_bor(b)[-1][2])) + 18,
+                             "TD {:.1f} m".format(kedalaman))
+
+        # Judul, label A/A', sumbu sederhana, legenda, skala.
+        painter.setPen(QPen(QColor("black"), 2))
+        painter.drawText(kiri, 45, "Penampang Korelasi Bor A-A'")
+        painter.drawText(kiri, 95, "A")
+        painter.drawText(kanan - 25, 95, "A'")
+        painter.drawText(kiri, bawah + 30,
+                         "Jarak sepanjang sayatan A-A' (m)")
+        painter.drawText(15, atas - 10, "Elevasi (m)")
+        for z in (z_bawah, (z_bawah + z_atas) / 2.0, z_atas):
+            painter.drawText(35, int(py(z)) + 4, "{:.0f}".format(z))
+        x_leg = kanan + 40
+        y_leg = atas
+        painter.drawText(x_leg, y_leg - 15, "Legenda Litologi")
         for lito, warna in lito_warna.items():
             painter.setBrush(QColor(warna))
-            painter.drawRect(x_leg, y_leg, 18, 12)
             painter.setPen(QPen(QColor("black"), 1))
-            painter.drawText(x_leg + 24, y_leg + 12, lito)
-            x_leg += 24 + 9 * len(lito) + 30
+            painter.drawRect(x_leg, y_leg, 24, 16)
+            painter.drawText(x_leg + 32, y_leg + 14, lito)
+            y_leg += 28
+        for i, baris in enumerate(teks_skala.splitlines()):
+            painter.drawText(kiri, tinggi - 70 + i * 20, baris)
         painter.end()
         img.save(path, "PNG")
         return "QImage (matplotlib tidak ada)"
+
 
     # ------------------------------------------------------------------
     # 10. Geostatistik dasar
