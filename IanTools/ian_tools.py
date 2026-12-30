@@ -16,7 +16,10 @@ Fitur (dock panel + menu + toolbar):
                           project (peta + grid koordinat, panel kanan berisi
                           judul, panah utara, skala batang, legenda, peta
                           inset, dan kotak pengesahan).
-6. Zona UTM             : zona UTM + EPSG dari centroid layer aktif.
+6. Zona UTM             : zona UTM + EPSG dari centroid layer aktif;
+                          koordinat meter tanpa CRS benar ditawari
+                          pilihan daerah Indonesia (koordinat meter
+                          saja tidak bisa menentukan zona).
 7. Kontur + Van Zuidam  : kontur mayor/minor berlabel + kelas lereng
                           Van Zuidam dari DEM.
 8. Analisis DAS         : watershed dari DEM (butuh GRASS); ada
@@ -26,14 +29,22 @@ Fitur (dock panel + menu + toolbar):
 9. Sayatan A-A'         : penampang korelasi bor berwarna menyambung
                           antar bor + kolom log bor + legenda litologi.
 10. Geostatistik dasar  : statistik + variogram eksperimental isotropik.
+11. Unduh DEM area layer: unduh tile DEM Copernicus GLO-30 (30 m)
+                          publik dari AWS yang menutupi extent layer
+                          aktif + buffer, lalu clip dan tambah ke
+                          project. Ini BUKAN DEMNAS BIG (DEMNAS perlu
+                          unduh manual dari situs BIG).
 """
 
 import csv
 import datetime
 import math
+import re
 import statistics
 import os
 import traceback
+import urllib.error
+import urllib.request
 
 from PyQt5.QtCore import Qt, QUrl
 from PyQt5.QtGui import QColor, QDesktopServices, QIcon, QImage, QPainter, QPen, QPolygonF
@@ -57,6 +68,7 @@ from qgis.core import (
     QgsApplication,
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
+    QgsGeometry,
     QgsPointXY,
     QgsRasterLayer,
     QgsLayoutItemLabel,
@@ -164,6 +176,7 @@ class IanToolsDock(QDockWidget):
             ("8. Analisis DAS (Watershed)", self.plugin.analisis_das),
             ("9. Sayatan A-A' + Korelasi Bor", self.plugin.sayatan_bor),
             ("10. Geostatistik Dasar", self.plugin.geostatistik),
+            ("11. Unduh DEM Area Layer", self.plugin.unduh_dem),
         ]:
             btn = QPushButton(teks)
             btn.clicked.connect(cb)
@@ -186,6 +199,30 @@ class IanTools:
     """Kelas utama plugin IanTools."""
 
     MENU_NAME = "&IanTools"
+
+    # Daerah tambang umum Indonesia -> (zona UTM, belahan). Dipakai
+    # hanya sebagai petunjuk lokasi dari pengguna: koordinat meter
+    # saja tidak bisa menentukan zona, karena angka X/Y yang sama
+    # ada di semua zona. Daerah yang membentang melewati batas zona
+    # atau khatulistiwa dipecah jadi entri terpisah.
+    DAERAH_UTM = [
+        ("Bangka — 48S", 48, "S"),
+        ("Belitung — 48S", 48, "S"),
+        ("Sumatera Selatan — 48S", 48, "S"),
+        ("Lampung — 48S", 48, "S"),
+        ("Jawa Barat — 48S", 48, "S"),
+        ("Jawa Timur — 49S", 49, "S"),
+        ("Kalimantan Selatan/Timur — 50S", 50, "S"),
+        ("NTB (Lombok/Sumbawa) — 50S", 50, "S"),
+        ("Sulawesi Tengah/Tenggara — 51S", 51, "S"),
+        ("Sulawesi Utara — 51N", 51, "N"),
+        ("NTT (Flores/Timor) — 51S", 51, "S"),
+        ("Halmahera utara — 52N", 52, "N"),
+        ("Halmahera selatan — 52S", 52, "S"),
+        ("Papua barat — 52S", 52, "S"),
+        ("Papua tengah — 53S", 53, "S"),
+        ("Papua timur — 54S", 54, "S"),
+    ]
 
     def __init__(self, iface):
         self.iface = iface
@@ -252,6 +289,7 @@ class IanTools:
             ("das.png", "Analisis DAS", self.analisis_das, "Watershed dari DEM aktif (GRASS/SAGA)"),
             ("sayatan.png", "Sayatan A-A' + korelasi bor", self.sayatan_bor, "Penampang perlapisan sepanjang garis sayatan"),
             ("geostatistik.png", "Geostatistik dasar", self.geostatistik, "Statistik dan variogram eksperimental"),
+            ("dem.png", "Unduh DEM area layer", self.unduh_dem, "Unduh DEM Copernicus GLO-30 (30 m) untuk extent layer aktif + buffer"),
         ]:
             self._tambah_action(self._icon(ikon), teks, cb, tip)
 
@@ -909,7 +947,8 @@ class IanTools:
             return None
         return layers[[l.name() for l in layers].index(nama)]
 
-    def _pilih_field(self, layer, judul, numerik_saja=False):
+    def _pilih_field(self, layer, judul, numerik_saja=False,
+                     kandidat=None):
         fields = []
         for f in layer.fields():
             if numerik_saja and not f.isNumeric():
@@ -917,8 +956,32 @@ class IanTools:
             fields.append(f.name())
         if not fields:
             return None
+        # Auto-deteksi default dari nama field umum. Pencocokan
+        # dinormalisasi (huruf kecil, spasi/strip -> underscore),
+        # urutan kandidat adalah urutan prioritas.
+        indeks_default = 0
+        if kandidat:
+            def normal(teks):
+                return re.sub(r"[^a-z0-9]+", "_",
+                              str(teks).strip().lower()).strip("_")
+            peta = {normal(nama): i for i, nama in enumerate(fields)}
+            for nama_kandidat in kandidat:
+                kunci = normal(nama_kandidat)
+                if kunci in peta:
+                    indeks_default = peta[kunci]
+                    break
+            else:
+                for nama_kandidat in kandidat:
+                    kunci = normal(nama_kandidat)
+                    cocok = [i for nama_norm, i in peta.items()
+                             if nama_norm.startswith(kunci + "_")
+                             or nama_norm.endswith("_" + kunci)]
+                    if cocok:
+                        indeks_default = cocok[0]
+                        break
         nama, ok = QInputDialog.getItem(
-            self.iface.mainWindow(), "IanTools", judul, fields, 0, False)
+            self.iface.mainWindow(), "IanTools", judul, fields,
+            indeks_default, False)
         return nama if ok else None
 
     # ------------------------------------------------------------------
@@ -927,6 +990,105 @@ class IanTools:
     def zona_utm(self):
         self._aman("menghitung zona UTM", self._zona_utm)
 
+    @staticmethod
+    def _zona_dari_crs_utm(crs):
+        """Baca (zona, belahan) dari CRS UTM, atau None bila bukan UTM.
+
+        Mencoba EPSG:326xx/327xx, deskripsi 'UTM zone 51S', dan
+        parameter proj '+zone=51 +south'.
+        """
+        authid = (crs.authid() or "").upper()
+        m = re.match(r"EPSG:(326|327)(\d{2})$", authid)
+        if m:
+            zona = int(m.group(2))
+            if 1 <= zona <= 60:
+                return zona, ("N" if m.group(1) == "326" else "S")
+        for teks in (crs.description() or "", crs.toProj() or ""):
+            m = re.search(r"UTM\s+zone\s+(\d{1,2})\s*([NS])", teks,
+                          re.IGNORECASE)
+            if m and 1 <= int(m.group(1)) <= 60:
+                return int(m.group(1)), m.group(2).upper()
+            m = re.search(r"\+zone=(\d{1,2})\b", teks)
+            if m and 1 <= int(m.group(1)) <= 60:
+                selatan = "+south" in teks.lower()
+                return int(m.group(1)), ("S" if selatan else "N")
+        return None
+
+    def _zona_utm_tidak_valid(self, layer, x, y, crs):
+        """Koordinat di luar rentang lon/lat: jangan hitung zona.
+
+        Koordinat seperti x=334298, y=9722575 tampak sudah UTM/meter
+        tetapi CRS layer belum benar (mis. masih EPSG:4326), sehingga
+        transform menghasilkan lon/lat mustahil. Koordinat meter saja
+        tidak bisa menentukan zona, jadi tawarkan pilihan daerah
+        Indonesia / ketik zona manual, atau minta set CRS layer dulu.
+        """
+        pesan = (
+            "Layer: {}\n"
+            "Centroid terbaca: x {:.3f}, y {:.3f} (CRS layer: {})\n"
+            "Koordinat ini di luar rentang bujur/lintang "
+            "(-180..180 / -90..90), jadi zona UTM TIDAK dihitung.\n"
+            "Koordinatnya tampak sudah UTM/meter, tetapi CRS layer "
+            "belum benar. Set CRS layer dulu (klik kanan layer > "
+            "Layer CRS > Set Layer CRS, pilih UTM zona yang benar), "
+            "lalu klik tombol ini lagi.".format(
+                layer.name(), x, y,
+                crs.authid() or crs.description() or "tidak terdefinisi"))
+        self._tulis_output(pesan)
+        # Koordinat meter saja tidak bisa menentukan zona: angka X/Y
+        # yang sama ada di semua zona UTM. Yang bisa menentukan zona
+        # adalah petunjuk lokasi dari pengguna, jadi tawarkan daftar
+        # daerah Indonesia (plus ketik manual / batal set CRS dulu).
+        pilihan_manual = "Ketik zona manual (mis. 51S)..."
+        pilihan_batal = "Batal — set CRS layer dulu"
+        daftar = ([nama for nama, _z, _b in self.DAERAH_UTM]
+                  + [pilihan_manual, pilihan_batal])
+        pilihan, ok = QInputDialog.getItem(
+            self.iface.mainWindow(), "IanTools — Zona UTM",
+            "Koordinat tampak sudah UTM/meter, CRS layer belum benar.\n"
+            "Koordinat meter saja tidak bisa menentukan zona (angka "
+            "yang sama ada di semua zona).\n"
+            "Data ini dari daerah mana?",
+            daftar, 0, False)
+        if not ok or pilihan == pilihan_batal:
+            return
+        if pilihan == pilihan_manual:
+            teks, ok = QInputDialog.getText(
+                self.iface.mainWindow(), "IanTools — Zona UTM",
+                "Ketik zona UTM yang diketahui (mis. 51S):",
+                text="")
+            if not ok or not teks.strip():
+                return
+            m = re.match(r"^\s*(\d{1,2})\s*([NSns])\s*$", teks)
+            if not m or not (1 <= int(m.group(1)) <= 60):
+                self._tulis_output(
+                    "Zona '{}' tidak terbaca. Format yang benar mis. "
+                    "51S atau 48S (angka 1-60 + N/S). Set CRS layer "
+                    "manual dulu, lalu coba lagi.".format(teks.strip()))
+                return
+            zona = int(m.group(1))
+            belahan = m.group(2).upper()
+            sumber = "Zona dari pengguna"
+        else:
+            _nama, zona, belahan = next(
+                d for d in self.DAERAH_UTM if d[0] == pilihan)
+            sumber = "Daerah dipilih: {}".format(pilihan)
+        epsg = (32600 if belahan == "N" else 32700) + zona
+        self._tulis_output(
+            "{}\n"
+            "Zona UTM: {}{}\n"
+            "EPSG: EPSG:{} (WGS 84 / UTM zone {}{})\n"
+            "Catatan: zona ini dari petunjuk daerah/zona yang kamu "
+            "pilih, bukan dari koordinat meternya — koordinat meter "
+            "saja tidak bisa menentukan zona. Daerah yang "
+            "membentang melewati batas zona/khatulistiwa bisa beda "
+            "zona di ujungnya.\n"
+            "Set CRS layer '{}' ke EPSG:{} (klik kanan layer > "
+            "Layer CRS > Set Layer CRS) agar layer jatuh di tempat "
+            "yang benar, lalu klik tombol ini lagi untuk "
+            "verifikasi.".format(sumber, zona, belahan, epsg, zona,
+                                 belahan, layer.name(), epsg))
+
     def _zona_utm(self):
         layer = self._layer_aktif()
         if layer is None:
@@ -934,13 +1096,37 @@ class IanTools:
         pusat = layer.extent().center()
         crs = layer.crs()
         if not crs.isValid():
-            self._tulis_output("CRS layer '{}' tidak terdefinisi, zona UTM tidak bisa dihitung.".format(layer.name()))
+            self._zona_utm_tidak_valid(layer, pusat.x(), pusat.y(), crs)
+            return
+        # CRS layer sudah UTM: zona dibaca dari CRS-nya, bukan
+        # dihitung dari koordinat meter yang disangka lon/lat.
+        dari_crs = self._zona_dari_crs_utm(crs)
+        if dari_crs is not None:
+            zona, belahan = dari_crs
+            epsg = (32600 if belahan == "N" else 32700) + zona
+            self._tulis_output(
+                "Layer: {}\nCentroid: x {:.3f}, y {:.3f} (meter)\n"
+                "CRS layer: {} ({})\n"
+                "Zona UTM (dari CRS layer): {}{}\n"
+                "EPSG: EPSG:{} (WGS 84 / UTM zone {}{})".format(
+                    layer.name(), pusat.x(), pusat.y(),
+                    crs.authid() or "-", crs.description() or "-",
+                    zona, belahan, epsg, zona, belahan))
             return
         wgs = QgsCoordinateReferenceSystem("EPSG:4326")
         tr = QgsCoordinateTransform(crs, wgs, QgsProject.instance())
         titik = tr.transform(QgsPointXY(pusat.x(), pusat.y()))
         lon, lat = titik.x(), titik.y()
+        # Validasi wajib: hasil transform di luar rentang lon/lat
+        # berarti CRS layer salah label (koordinat meter dibaca
+        # sebagai derajat). Jangan pernah menghitung zona darinya.
+        if (not math.isfinite(lon) or not math.isfinite(lat)
+                or not (-180.0 <= lon <= 180.0)
+                or not (-90.0 <= lat <= 90.0)):
+            self._zona_utm_tidak_valid(layer, pusat.x(), pusat.y(), crs)
+            return
         zona = int((lon + 180) // 6) + 1
+        zona = max(1, min(60, zona))
         belahan = "N" if lat >= 0 else "S"
         epsg = (32600 if lat >= 0 else 32700) + zona
         self._tulis_output(
@@ -1573,6 +1759,102 @@ class IanTools:
     def sayatan_bor(self):
         self._aman("membuat sayatan bor", self._sayatan_bor)
 
+    def _crs_metrik_sayatan(self, garis, bor, geom_garis_asli):
+        """Tentukan CRS meter bersama untuk garis + titik bor.
+
+        Mengembalikan (crs_metrik, pesan_error). CRS geografis/derajat
+        ditransform ke UTM setempat (dari centroid garis dalam
+        bujur/lintang) agar jarak sayatan dan toleransi dalam meter,
+        bukan derajat (penyebab lama: panjang sayatan terbaca 1 m).
+        CRS tidak terdefinisi dengan koordinat tampak meter ditolak:
+        zona UTM-nya tidak bisa ditebak dari angka meter saja.
+        """
+        crs_garis = garis.crs()
+        crs_bor = bor.crs()
+
+        def geografis(crs):
+            try:
+                return crs.isValid() and crs.isGeographic()
+            except Exception:
+                return False
+
+        def satuan_meter(crs):
+            try:
+                return (crs.isValid()
+                        and crs.mapUnits() == QgsUnitTypes.DistanceMeters)
+            except Exception:
+                return False
+
+        # Keduanya sudah proyeksi meter: pakai CRS garis (bor
+        # ditransform ke situ bila CRS-nya beda).
+        if satuan_meter(crs_garis) and satuan_meter(crs_bor):
+            return crs_garis, None
+
+        # Tentukan CRS sumber bujur/lintang untuk centroid garis.
+        pusat = geom_garis_asli.centroid().asPoint()
+        if crs_garis.isValid():
+            crs_sumber = crs_garis
+        elif (-180.0 <= pusat.x() <= 180.0
+              and -90.0 <= pusat.y() <= 90.0):
+            # Tanpa CRS tetapi koordinat dalam rentang bujur/lintang:
+            # anggap EPSG:4326.
+            crs_sumber = QgsCoordinateReferenceSystem("EPSG:4326")
+        else:
+            return None, (
+                "CRS layer garis/bor belum benar dan koordinatnya "
+                "tampak sudah meter/UTM (centroid garis x {:.3f}, "
+                "y {:.3f}), jadi jarak sayatan tidak bisa dihitung "
+                "dengan benar. Set CRS layer garis dan titik bor ke "
+                "CRS meter yang benar dulu (mis. EPSG:32751 untuk "
+                "Sulawesi 51S; klik kanan layer > Layer CRS > Set "
+                "Layer CRS), lalu klik tombol sayatan lagi.".format(
+                    pusat.x(), pusat.y()))
+        if not crs_bor.isValid() and not (
+                -180.0 <= bor.extent().center().x() <= 180.0
+                and -90.0 <= bor.extent().center().y() <= 90.0):
+            return None, (
+                "CRS layer titik bor belum terdefinisi dan "
+                "koordinatnya tampak sudah meter/UTM. Set CRS layer "
+                "titik bor ke CRS meter yang benar dulu (mis. "
+                "EPSG:32751 untuk Sulawesi 51S), lalu klik tombol "
+                "sayatan lagi.")
+        # Centroid garis -> bujur/lintang -> zona UTM setempat.
+        wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+        try:
+            titik = QgsCoordinateTransform(
+                crs_sumber, wgs, QgsProject.instance()).transform(pusat)
+        except Exception:
+            titik = None
+        if (titik is None or not math.isfinite(titik.x())
+                or not math.isfinite(titik.y())
+                or not (-180.0 <= titik.x() <= 180.0)
+                or not (-90.0 <= titik.y() <= 90.0)):
+            return None, (
+                "Centroid garis sayatan tidak terbaca sebagai "
+                "bujur/lintang yang valid, jadi CRS meter setempat "
+                "tidak bisa ditentukan. Set CRS layer garis dan "
+                "titik bor ke CRS meter yang benar dulu (mis. UTM "
+                "setempat), lalu klik tombol sayatan lagi.")
+        zona = max(1, min(60, int((titik.x() + 180.0) // 6) + 1))
+        epsg = (32600 if titik.y() >= 0 else 32700) + zona
+        return QgsCoordinateReferenceSystem(
+            "EPSG:{}".format(epsg)), None
+
+    @staticmethod
+    def _geom_ke_crs(geom, crs_asal, crs_tujuan):
+        """Salin geometri dan transform ke CRS tujuan (meter)."""
+        hasil = QgsGeometry(geom)
+        if crs_asal.isValid() and crs_asal != crs_tujuan:
+            hasil.transform(QgsCoordinateTransform(
+                crs_asal, crs_tujuan, QgsProject.instance()))
+        elif not crs_asal.isValid():
+            # Koordinat tanpa CRS yang lolos validasi adalah
+            # bujur/lintang (EPSG:4326).
+            hasil.transform(QgsCoordinateTransform(
+                QgsCoordinateReferenceSystem("EPSG:4326"), crs_tujuan,
+                QgsProject.instance()))
+        return hasil
+
     def _sayatan_bor(self):
         garis = self._pilih_layer("Layer garis sayatan A-A':",
             lambda l: isinstance(l, QgsVectorLayer)
@@ -1591,19 +1873,63 @@ class IanTools:
                 "titik XY sama untuk bor yang sama, field nama bor, elevasi collar, "
                 "litologi, dan tebal interval (m), urut dari atas ke bawah.")
             return
-        f_nama = self._pilih_field(bor, "Field nama bor:")
-        f_elev = self._pilih_field(bor, "Field elevasi collar (m):", True)
-        f_lito = self._pilih_field(bor, "Field litologi:")
-        f_tebal = self._pilih_field(bor, "Field tebal interval (m):", True)
+        # Default dialog auto-terdeteksi dari nama field umum, agar
+        # tidak salah pilih (mis. tebal terbaca z_collar/x dan
+        # collar terbaca 0).
+        f_nama = self._pilih_field(
+            bor, "Field nama bor:",
+            kandidat=["hole_id", "holeid", "id_bor", "bh_id",
+                      "nama_bor", "borehole", "hole", "nama"])
+        f_elev = self._pilih_field(
+            bor, "Field elevasi collar (m):", True,
+            kandidat=["z_collar", "collar_elev", "elev_collar",
+                      "elevasi_collar", "collar", "elevasi",
+                      "elevation", "z"])
+        f_lito = self._pilih_field(
+            bor, "Field litologi:",
+            kandidat=["litho", "litologi", "lithology", "lith",
+                      "rock_type", "ore_type"])
+        f_tebal = self._pilih_field(
+            bor, "Field tebal interval (m):", True,
+            kandidat=["tebal", "thickness", "thick",
+                      "tebal_interval", "interval_thickness"])
         if None in (f_nama, f_elev, f_lito, f_tebal):
             return
+        toleransi, ok = QInputDialog.getDouble(
+            self.iface.mainWindow(), "IanTools — Sayatan A-A'",
+            "Toleransi jarak bor dari garis sayatan (m):\n"
+            "Hanya bor dalam jarak ini yang dipakai.",
+            25.0, 0.0, 100000.0, 1)
+        if not ok:
+            return
         feat_garis = next(garis.getFeatures(), None)
-        if feat_garis is None:
+        if feat_garis is None or not feat_garis.geometry() \
+                or feat_garis.geometry().isEmpty():
             self._tulis_output("Layer garis sayatan kosong.")
             return
-        geom_garis = feat_garis.geometry()
-        # Kelompokkan interval per bor, urutan sesuai urutan fitur
+        # Semua jarak dihitung dalam CRS meter bersama. CRS derajat
+        # ditransform ke UTM setempat; CRS meter salah label ditolak
+        # dengan pesan jelas (lihat _crs_metrik_sayatan).
+        crs_metrik, pesan_error = self._crs_metrik_sayatan(
+            garis, bor, feat_garis.geometry())
+        if crs_metrik is None:
+            self._tulis_output(pesan_error)
+            return
+        geom_garis = self._geom_ke_crs(
+            feat_garis.geometry(), garis.crs(), crs_metrik)
+        panjang_garis = geom_garis.length()
+        if not math.isfinite(panjang_garis) or panjang_garis <= 0:
+            self._tulis_output(
+                "Panjang garis sayatan tidak valid sesudah "
+                "ditransform ke {}. Cek CRS layer garis.".format(
+                    crs_metrik.authid()))
+            return
+        # Kelompokkan interval per bor, urutan sesuai urutan fitur.
+        # Hanya bor dalam toleransi jarak tegak lurus dari garis
+        # yang dipakai, agar penampang tidak menumpuk semua bor di
+        # project (bug lama: 125 bor ikut semua).
         bor_dict = {}
+        bor_ditolak = set()
         for f in bor.getFeatures():
             if not f.geometry() or f.geometry().isEmpty():
                 continue
@@ -1611,17 +1937,29 @@ class IanTools:
                 elev = float(f[f_elev]); tebal = float(f[f_tebal])
             except (TypeError, ValueError):
                 continue
-            nama = str(f[f_nama])
-            titik = f.geometry().asPoint()
-            jarak = geom_garis.lineLocatePoint(f.geometry())
+            nama = str(f[f_nama]).strip()
+            geom_titik = self._geom_ke_crs(
+                f.geometry(), bor.crs(), crs_metrik)
+            jarak_tegak = geom_garis.distance(geom_titik)
+            if jarak_tegak > toleransi:
+                bor_ditolak.add(nama)
+                continue
+            jarak = geom_garis.lineLocatePoint(geom_titik)
             entri = bor_dict.setdefault(nama, {
-                "nama": nama, "jarak": jarak, "elev": elev, "interval": []})
+                "nama": nama, "jarak": jarak, "elev": elev,
+                "jarak_tegak": jarak_tegak, "interval": []})
             entri["interval"].append((str(f[f_lito]), tebal))
         daftar = sorted(bor_dict.values(), key=lambda b: b["jarak"])
         if len(daftar) < 2:
             self._tulis_output(
-                "Minimal 2 bor untuk korelasi sayatan, ditemukan {}. "
-                "Cek field elevasi/tebal harus numerik.".format(len(daftar)))
+                "Minimal 2 bor dalam toleransi {:.0f} m dari garis "
+                "sayatan, ditemukan {} bor ({} bor di luar "
+                "toleransi). Perbesar toleransi atau geser garis "
+                "sayatan melewati titik bor, lalu coba lagi. "
+                "Field terpilih: nama={}, collar={}, litologi={}, "
+                "tebal={}.".format(
+                    toleransi, len(daftar), len(bor_ditolak),
+                    f_nama, f_elev, f_lito, f_tebal))
             return
         path, _ = QFileDialog.getSaveFileName(
             self.iface.mainWindow(), "Simpan penampang sayatan A-A'",
@@ -1630,14 +1968,22 @@ class IanTools:
             return
         if not path.lower().endswith(".png"):
             path += ".png"
-        cara = self._gambar_sayatan(daftar, path)
+        cara = self._gambar_sayatan(daftar, path, panjang_garis)
         QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         self._tulis_output(
-            "Sayatan A-A' dibuat ({}) dari {} bor: {}.\nFile: {}\n"
+            "Sayatan A-A' dibuat ({}) dari {} bor dalam toleransi "
+            "{:.0f} m dari garis ({} bor di luar toleransi tidak "
+            "dipakai): {}.\n"
+            "Panjang garis sayatan: {:.0f} m (jarak dihitung dalam "
+            "{}, meter).\n"
+            "Field terpilih: nama={}, collar={}, litologi={}, "
+            "tebal={}.\nFile: {}\n"
             "Perlapisan diinterpolasi lurus antar bor sejenis urutan interval; "
             "cek lagi korelasinya secara geologi sebelum dipakai.".format(
-                cara, len(daftar),
-                ", ".join(b["nama"] for b in daftar), path))
+                cara, len(daftar), toleransi, len(bor_ditolak),
+                ", ".join(b["nama"] for b in daftar), panjang_garis,
+                crs_metrik.authid(), f_nama, f_elev, f_lito, f_tebal,
+                path))
 
     @staticmethod
     def _batas_bor(b):
@@ -1748,10 +2094,15 @@ class IanTools:
             hasil.append((lito, atas1, bawah1, atas2, bawah2))
         return hasil
 
-    def _gambar_sayatan(self, daftar, path):
+    def _gambar_sayatan(self, daftar, path, panjang_garis=None):
         lito_warna = self._warna_litologi(daftar)
-        x0 = min(b["jarak"] for b in daftar)
-        x1 = max(b["jarak"] for b in daftar)
+        # Sumbu jarak = sepanjang garis A-A' dalam meter (0 di A,
+        # panjang garis di A'), bukan rentang bor saja.
+        if panjang_garis and panjang_garis > 0:
+            x0, x1 = 0.0, float(panjang_garis)
+        else:
+            x0 = min(b["jarak"] for b in daftar)
+            x1 = max(b["jarak"] for b in daftar)
         z_atas = max(b["elev"] for b in daftar)
         z_bawah = min(self._batas_bor(b)[-1][2] for b in daftar)
         rentang_x = max(x1 - x0, 1.0)
@@ -1800,7 +2151,8 @@ class IanTools:
 
             # 3) Kolom log bor vertikal + label di tiap bor.
             for b in daftar:
-                for lito, z_top, z_bot in self._batas_bor(b):
+                batas = self._batas_bor(b)
+                for lito, z_top, z_bot in batas:
                     ax.add_patch(MplRectangle(
                         (b["jarak"] - lebar_kolom / 2.0, z_bot),
                         lebar_kolom, z_top - z_bot,
@@ -1811,7 +2163,9 @@ class IanTools:
                             "{:.1f} m".format(z_top - z_bot),
                             (b["jarak"] + lebar_kolom, (z_top + z_bot) / 2.0),
                             fontsize=7, va="center", zorder=5)
-                kedalaman = b["elev"] - self._batas_bor(b)[-1][2]
+                # Label nama/collar/TD tepat sekali per bor,
+                # bukan per interval.
+                kedalaman = b["elev"] - batas[-1][2]
                 ax.annotate(
                     "{}\nCollar {:.1f} m".format(b["nama"], b["elev"]),
                     (b["jarak"], b["elev"]),
@@ -1819,7 +2173,7 @@ class IanTools:
                     ha="center", fontsize=9, fontweight="bold", zorder=5)
                 ax.annotate(
                     "TD {:.1f} m".format(kedalaman),
-                    (b["jarak"], self._batas_bor(b)[-1][2]),
+                    (b["jarak"], batas[-1][2]),
                     textcoords="offset points", xytext=(0, -14),
                     ha="center", fontsize=8, zorder=5)
 
@@ -1885,13 +2239,15 @@ class IanTools:
                 int(py(daftar[i + 1]["elev"])))
         lebar_px = max(int(lebar_kolom / rentang_x * (kanan - kiri)), 8)
         for b in daftar:
-            for lito, z_top, z_bot in self._batas_bor(b):
+            batas = self._batas_bor(b)
+            for lito, z_top, z_bot in batas:
                 painter.setBrush(QColor(lito_warna[lito]))
                 painter.setPen(QPen(QColor("black"), 1))
                 painter.drawRect(
                     int(px(b["jarak"]) - lebar_px / 2), int(py(z_top)),
                     lebar_px, max(int(py(z_bot) - py(z_top)), 1))
-            kedalaman = b["elev"] - self._batas_bor(b)[-1][2]
+            # Label nama/collar/TD tepat sekali per bor.
+            kedalaman = b["elev"] - batas[-1][2]
             painter.setPen(QPen(QColor("black"), 1))
             painter.drawText(int(px(b["jarak"])) - 30,
                              int(py(b["elev"])) - 24, b["nama"])
@@ -1899,7 +2255,7 @@ class IanTools:
                              int(py(b["elev"])) - 8,
                              "Collar {:.1f} m".format(b["elev"]))
             painter.drawText(int(px(b["jarak"])) - 30,
-                             int(py(self._batas_bor(b)[-1][2])) + 18,
+                             int(py(batas[-1][2])) + 18,
                              "TD {:.1f} m".format(kedalaman))
 
         # Judul, label A/A', sumbu sederhana, legenda, skala.
@@ -2010,3 +2366,332 @@ class IanTools:
                 w.writerows(csv_baris)
             self._tulis_output("\n".join(baris) + "\nCSV tersimpan: " + path)
 
+
+
+    # ------------------------------------------------------------------
+    # 11. Unduh DEM area layer (Copernicus GLO-30)
+    # ------------------------------------------------------------------
+    def unduh_dem(self):
+        self._aman("mengunduh DEM area layer", self._unduh_dem)
+
+    @staticmethod
+    def _tile_copernicus(lon_sw, lat_sw):
+        """Nama file + URL tile Copernicus GLO-30 1x1 derajat.
+
+        Tile dinamai dari sudut barat daya (floor bujur/lintang),
+        mis. lon 121,2 / lat -2,5 -> tile E121 S03.
+        """
+        belahan_lat = "N" if lat_sw >= 0 else "S"
+        belahan_lon = "E" if lon_sw >= 0 else "W"
+        nama = "Copernicus_DSM_COG_10_{}{:02d}_00_{}{:03d}_00_DEM".format(
+            belahan_lat, abs(lat_sw), belahan_lon, abs(lon_sw))
+        berkas = nama + ".tif"
+        url = ("https://copernicus-dem-30m.s3.amazonaws.com/"
+               "{}/{}".format(nama, berkas))
+        return berkas, url
+
+    def _unduh_dem(self):
+        layer = self._layer_aktif()
+        if layer is None:
+            return
+        crs = layer.crs()
+        if not crs.isValid():
+            self._tulis_output(
+                "CRS layer '{}' belum terdefinisi, jadi extent-nya "
+                "tidak bisa diubah ke bujur/lintang untuk mencari "
+                "tile DEM. Set CRS layer dulu (klik kanan layer > "
+                "Layer CRS > Set Layer CRS; untuk titik bor Sulawesi "
+                "mis. EPSG:32751 / UTM 51S), lalu klik tombol ini "
+                "lagi.".format(layer.name()))
+            return
+        extent = layer.extent()
+        if extent.isEmpty():
+            self._tulis_output(
+                "Extent layer '{}' kosong, tidak ada area untuk "
+                "diunduh DEM-nya.".format(layer.name()))
+            return
+        # Extent layer -> EPSG:4326 (bujur/lintang).
+        if (crs.authid() or "").upper() == "EPSG:4326":
+            rect = QgsRectangle(extent)
+        else:
+            wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+            tr = QgsCoordinateTransform(crs, wgs, QgsProject.instance())
+            try:
+                rect = tr.transformBoundingBox(extent)
+            except Exception:
+                rect = None
+        # Validasi wajib, sama seperti tombol Zona UTM: hasil di luar
+        # rentang bujur/lintang berarti CRS layer salah label
+        # (koordinat meter dibaca derajat) — jangan unduh tile dari
+        # angka mustahil itu.
+        if (rect is None or rect.isEmpty()
+                or not all(math.isfinite(v) for v in (
+                    rect.xMinimum(), rect.xMaximum(),
+                    rect.yMinimum(), rect.yMaximum()))
+                or not (-180.0 <= rect.xMinimum() <= 180.0)
+                or not (-180.0 <= rect.xMaximum() <= 180.0)
+                or not (-90.0 <= rect.yMinimum() <= 90.0)
+                or not (-90.0 <= rect.yMaximum() <= 90.0)):
+            self._tulis_output(
+                "Extent layer '{}' sesudah diubah ke bujur/lintang "
+                "berada di luar rentang -180..180 / -90..90, jadi "
+                "tile DEM TIDAK diunduh.\n"
+                "Koordinat layer tampak sudah UTM/meter tetapi CRS "
+                "layer belum benar (CRS sekarang: {}). Set CRS layer "
+                "dulu (klik kanan layer > Layer CRS > Set Layer CRS; "
+                "untuk titik bor Sulawesi mis. EPSG:32751 / UTM 51S), "
+                "lalu klik tombol ini lagi.".format(
+                    layer.name(),
+                    crs.authid() or crs.description() or "tidak terdefinisi"))
+            return
+        buffer_km, ok = QInputDialog.getDouble(
+            self.iface.mainWindow(), "IanTools — Unduh DEM",
+            "Buffer di sekeliling extent layer (km):",
+            2.0, 0.0, 50.0, 1)
+        if not ok:
+            return
+        # Buffer km -> derajat (pendekatan: 1 derajat lintang
+        # ~111,32 km; bujur menyusut mengikuti cos lintang).
+        lat_tengah = max(-85.0, min(85.0, rect.center().y()))
+        d_lat = buffer_km / 111.32
+        d_lon = buffer_km / (111.32 * max(
+            math.cos(math.radians(lat_tengah)), 0.01))
+        xmin = max(-180.0, rect.xMinimum() - d_lon)
+        xmax = min(180.0, rect.xMaximum() + d_lon)
+        ymin = max(-90.0, rect.yMinimum() - d_lat)
+        ymax = min(90.0, rect.yMaximum() + d_lat)
+        # Tile 1x1 derajat yang menutupi extent + buffer. Sudut tile
+        # adalah floor bujur/lintang; tepi tepat di bilangan bulat
+        # tidak perlu tile sebelahnya (kurangi epsilon).
+        tiles = []
+        for lon_sw in range(int(math.floor(xmin)),
+                            int(math.floor(xmax - 1e-9)) + 1):
+            for lat_sw in range(int(math.floor(ymin)),
+                                int(math.floor(ymax - 1e-9)) + 1):
+                if -180 <= lon_sw < 180 and -90 <= lat_sw < 90:
+                    tiles.append((lon_sw, lat_sw))
+        if not tiles:
+            self._tulis_output(
+                "Tidak ada tile DEM yang menutupi extent layer '{}'."
+                .format(layer.name()))
+            return
+        if len(tiles) > 16:
+            jawab = QMessageBox.question(
+                self.iface.mainWindow(), "IanTools — Unduh DEM",
+                "Area ini butuh {} tile DEM (masing-masing bisa "
+                "10-40 MB). Unduh semuanya?".format(len(tiles)),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if jawab != QMessageBox.Yes:
+                return
+        folder = QFileDialog.getExistingDirectory(
+            self.iface.mainWindow(),
+            "Pilih folder simpan DEM Copernicus GLO-30")
+        if not folder:
+            return
+
+        progres = QProgressDialog(
+            "Mengunduh DEM Copernicus GLO-30 ({} tile)...".format(
+                len(tiles)),
+            "Batalkan", 0, 100, self.iface.mainWindow())
+        progres.setWindowTitle("IanTools — Unduh DEM")
+        progres.setWindowModality(Qt.WindowModal)
+        progres.setMinimumDuration(0)
+        progres.setValue(0)
+        progres.show()
+
+        terunduh = []   # path tile yang siap dipakai
+        dipakai_ulang = []
+        dilewati = []   # tile tidak ada di server (mis. lautan)
+        gagal = []
+        dibatalkan = False
+        try:
+            for i, (lon_sw, lat_sw) in enumerate(tiles):
+                if progres.wasCanceled():
+                    dibatalkan = True
+                    break
+                berkas, url = self._tile_copernicus(lon_sw, lat_sw)
+                tujuan = os.path.join(folder, berkas)
+                progres.setLabelText(
+                    "Tile {}/{}: {}".format(i + 1, len(tiles), berkas))
+                QApplication.processEvents()
+                if (os.path.exists(tujuan)
+                        and os.path.getsize(tujuan) > 1024 * 1024):
+                    terunduh.append(tujuan)
+                    dipakai_ulang.append(berkas)
+                    progres.setValue(int((i + 1) * 100 / len(tiles)))
+                    continue
+                sementara = tujuan + ".part"
+                try:
+                    permintaan = urllib.request.Request(
+                        url, headers={"User-Agent": "IanTools-QGIS"})
+                    with urllib.request.urlopen(
+                            permintaan, timeout=30) as respons:
+                        total = respons.headers.get("Content-Length")
+                        total = int(total) if total else 0
+                        terbaca = 0
+                        with open(sementara, "wb") as fh:
+                            while True:
+                                if progres.wasCanceled():
+                                    dibatalkan = True
+                                    break
+                                potong = respons.read(256 * 1024)
+                                if not potong:
+                                    break
+                                fh.write(potong)
+                                terbaca += len(potong)
+                                if total:
+                                    fraksi = terbaca / float(total)
+                                    progres.setValue(int(
+                                        (i + fraksi) * 100 / len(tiles)))
+                                QApplication.processEvents()
+                    if dibatalkan:
+                        if os.path.exists(sementara):
+                            os.remove(sementara)
+                        break
+                    os.replace(sementara, tujuan)
+                    terunduh.append(tujuan)
+                except urllib.error.HTTPError as e:
+                    if os.path.exists(sementara):
+                        os.remove(sementara)
+                    if e.code == 404:
+                        # Tile lautan / di luar cakupan memang tidak
+                        # diterbitkan; lewati, bukan kegagalan.
+                        dilewati.append(berkas)
+                    else:
+                        gagal.append("{} (HTTP {})".format(berkas, e.code))
+                except (urllib.error.URLError, OSError) as e:
+                    if os.path.exists(sementara):
+                        os.remove(sementara)
+                    gagal.append("{} ({})".format(berkas, e))
+                    # Offline / server tak terjangkau: berhenti, jangan
+                    # mengulang timeout untuk tiap tile.
+                    break
+                progres.setValue(int((i + 1) * 100 / len(tiles)))
+                QApplication.processEvents()
+        finally:
+            progres.close()
+
+        catatan_sumber = (
+            "Sumber: Copernicus DEM GLO-30 (DSM 30 m, publik dari "
+            "AWS). Ini BUKAN DEMNAS BIG — DEMNAS perlu diunduh "
+            "manual dari situs BIG. Copernicus GLO-30 adalah model "
+            "permukaan (termasuk vegetasi/bangunan) resolusi 30 m, "
+            "jadi lebih kasar dari DEMNAS, tetapi cukup untuk "
+            "kontur/DAS awal di sekitar area layer.")
+        if dibatalkan:
+            self._tulis_output(
+                "Unduhan DEM dibatalkan. Tile yang sudah selesai "
+                "tetap ada di folder {} ({} tile), belum ditambahkan "
+                "ke project.\n{}".format(
+                    folder, len(terunduh), catatan_sumber))
+            return
+        if not terunduh:
+            rincian = []
+            if dilewati:
+                rincian.append(
+                    "Tile tidak ada di server (kemungkinan lautan / "
+                    "di luar cakupan): " + ", ".join(dilewati))
+            if gagal:
+                rincian.append(
+                    "Gagal unduh: " + "; ".join(gagal) +
+                    "\nPeriksa koneksi internet lalu coba lagi — "
+                    "plugin ini butuh internet untuk mengunduh DEM.")
+            self._tulis_output(
+                "Tidak ada tile DEM yang berhasil diunduh untuk "
+                "extent layer '{}'.\n{}\n{}".format(
+                    layer.name(), "\n".join(rincian), catatan_sumber))
+            return
+
+        # Clip ke extent + buffer bila Processing/GDAL tersedia;
+        # kalau tidak, tambahkan tile apa adanya.
+        ditambahkan = []
+        catatan_clip = ""
+        processing = self._processing()
+        if processing is not None and self._algoritma_ada(
+                "gdal:cliprasterbyextent"):
+            try:
+                masukan = terunduh[0]
+                if len(terunduh) > 1:
+                    if not self._algoritma_ada("gdal:merge"):
+                        raise RuntimeError("gdal:merge tidak tersedia")
+                    gabungan = os.path.join(
+                        folder, "DEM_Copernicus_GLO30_gabungan.tif")
+                    processing.run("gdal:merge", {
+                        "INPUT": terunduh,
+                        "PCT": False,
+                        "SEPARATE": False,
+                        "NODATA_INPUT": None,
+                        "NODATA_OUTPUT": None,
+                        "OPTIONS": "",
+                        "DATA_TYPE": 0,
+                        "OUTPUT": gabungan,
+                    })
+                    masukan = gabungan
+                hasil_clip = os.path.join(
+                    folder, "DEM_Copernicus_GLO30_clip.tif")
+                processing.run("gdal:cliprasterbyextent", {
+                    "INPUT": masukan,
+                    "PROJWIN": "{},{},{},{}".format(xmin, xmax, ymin, ymax),
+                    "OVERCRS": False,
+                    "NODATA": None,
+                    "OPTIONS": "",
+                    "DATA_TYPE": 0,
+                    "OUTPUT": hasil_clip,
+                })
+                if not os.path.exists(hasil_clip):
+                    raise RuntimeError("file hasil clip tidak terbentuk")
+                lyr = QgsRasterLayer(
+                    hasil_clip, "DEM Copernicus GLO-30 (clip area layer)")
+                if not lyr.isValid():
+                    raise RuntimeError("layer hasil clip tidak valid")
+                QgsProject.instance().addMapLayer(lyr)
+                ditambahkan.append(hasil_clip)
+            except Exception as e:
+                catatan_clip = (
+                    "Clip ke extent+buffer gagal ({}), tile DEM "
+                    "ditambahkan apa adanya.".format(e))
+                ditambahkan = []
+        else:
+            catatan_clip = (
+                "Processing/GDAL tidak tersedia, tile DEM "
+                "ditambahkan apa adanya tanpa clip.")
+        if not ditambahkan:
+            for path in terunduh:
+                nama_tile = os.path.splitext(os.path.basename(path))[0]
+                lyr = QgsRasterLayer(
+                    path, "DEM Copernicus GLO-30 {}".format(nama_tile))
+                if lyr.isValid():
+                    QgsProject.instance().addMapLayer(lyr)
+                    ditambahkan.append(path)
+
+        baris = [
+            "DEM area layer '{}' selesai.".format(layer.name()),
+            "Extent + buffer {} km: bujur {:.5f}..{:.5f}, "
+            "lintang {:.5f}..{:.5f}".format(
+                _fmt_angka(buffer_km), xmin, xmax, ymin, ymax),
+            "Tile siap: {} ({} baru diunduh, {} sudah ada di folder)"
+            .format(len(terunduh),
+                    len(terunduh) - len(dipakai_ulang),
+                    len(dipakai_ulang)),
+            "Folder simpan: {}".format(folder),
+            "Ditambahkan ke project: {}".format(
+                ", ".join(os.path.basename(p) for p in ditambahkan)
+                or "tidak ada (layer raster tidak valid)"),
+        ]
+        if dilewati:
+            baris.append(
+                "Tile dilewati, tidak ada di server (lautan/di luar "
+                "cakupan): " + ", ".join(dilewati))
+        if gagal:
+            baris.append(
+                "Tile gagal diunduh: " + "; ".join(gagal) +
+                " — periksa internet, klik tombol ini lagi untuk "
+                "melanjutkan (tile yang sudah ada dipakai ulang).")
+        if catatan_clip:
+            baris.append(catatan_clip)
+        baris.append(catatan_sumber)
+        baris.append(
+            "Langkah berikutnya: jadikan layer DEM ini layer aktif, "
+            "lalu tombol 7 (kontur + Van Zuidam) atau tombol 8 "
+            "(DAS, clip ke canvas area WIUP dulu).")
+        self._tulis_output("\n".join(baris))
