@@ -1,9 +1,9 @@
 [general]
 name=IanTools
 qgisMinimumVersion=3.0
-description=Alat bantu sederhana untuk kerja peta tambang: info layer, zoom, export GeoPackage, dan layout peta cepat.
-about=IanTools adalah plugin QGIS sederhana buatan Ian untuk Arsan. Berisi tombol info layer aktif, zoom ke layer aktif, export layer aktif ke GeoPackage, dan buat layout peta sederhana dari canvas.
-version=0.1
+description=Alat bantu peta tambang: info layer, zoom, export GeoPackage, layout peta formal A3, zona UTM, kontur + kelas lereng Van Zuidam, analisis DAS, sayatan A-A' korelasi bor, dan geostatistik dasar.
+about=IanTools adalah plugin QGIS sederhana buatan Ian untuk Arsan. Berisi tombol info layer aktif, zoom ke layer aktif, export layer aktif ke GeoPackage, buat layout peta sederhana dari canvas, dan buat layout peta formal A3 (grid koordinat, legenda, inset, kotak pengesahan) dari layer project.
+version=0.3
 author=Ian
 email=
 homepage=
@@ -13,4 +13,4 @@ category=Vector
 icon=icon.png
 experimental=False
 deprecated=False
-tags=mine,geology,layout,export
+tags=mine,geology,layout,export,utm,contour,watershed,section,geostatistics
