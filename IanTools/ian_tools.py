@@ -12,13 +12,15 @@ Fitur (dock panel + menu + toolbar):
 4. Layout peta cepat    : buat print layout sederhana dari tampilan canvas
                           (peta + judul + legenda otomatis + peta inset
                           overview + skala batang + panah utara teks).
-5. Layout peta formal   : print layout A3 landscape meniru template
-                          peta topografi (panel peta kiri grid ganda UTM
-                          meter + geografis DMS, panel kanan judul
-                          multi-baris, panah utara, skala batang + skala
-                          angka, sistem referensi koordinat, legenda,
-                          insert peta kotak merah, footer institusi,
-                          placeholder logo).
+5. Layout peta formal   : print layout A3 landscape, panel peta kiri
+                          grid ganda UTM meter + geografis DMS, panel
+                          kanan berkotak per bagian (judul, kompas
+                          bintang U/B/T/S + skala, sistem referensi,
+                          legenda layer pilihan, tabel tonase opsional,
+                          insert peta, informasi/footer + logo).
+                          Jenis peta dipilih dulu: kontur/topografi,
+                          kemajuan tambang/sequence, kelas lereng,
+                          DAS, geologi, atau umum.
 6. Zona UTM             : zona UTM + EPSG dari centroid layer aktif;
                           koordinat meter tanpa CRS benar ditawari
                           pilihan daerah Indonesia (koordinat meter
@@ -69,10 +71,15 @@ from PyQt5.QtCore import QPointF
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
+    QDialog,
+    QDialogButtonBox,
     QDockWidget,
     QFileDialog,
+    QHBoxLayout,
     QInputDialog,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QProgressDialog,
     QPushButton,
@@ -532,31 +539,35 @@ class IanTools:
         ))
 
     @staticmethod
-    def _hitung_baris_legenda():
-        """Perkiraan baris legenda dari layer tercentang + kelasnya.
+    def _hitung_baris_legenda(layer_legenda=None):
+        """Perkiraan baris legenda dari layer pilihan + kelasnya.
 
+        Tanpa pilihan eksplisit, layer tercentang/terlihat dipakai.
         Layer satu simbol = 1 baris; layer berkelas = judul layer +
         satu baris per kelas. Dipakai memilih ukuran font legenda
         sebelum item dibuat, agar tidak meluber ke insert peta.
         """
         project = QgsProject.instance()
         baris = 0
-        try:
-            node_layers = project.layerTreeRoot().findLayers()
-        except Exception:
-            node_layers = []
-        layers = []
-        for node in node_layers:
+        if layer_legenda is not None:
+            layers = list(layer_legenda)
+        else:
             try:
-                if not node.itemVisibilityChecked():
-                    continue
-                layer = node.layer()
+                node_layers = project.layerTreeRoot().findLayers()
             except Exception:
-                layer = None
-            if layer is not None:
-                layers.append(layer)
-        if not layers:
-            layers = list(project.mapLayers().values())
+                node_layers = []
+            layers = []
+            for node in node_layers:
+                try:
+                    if not node.itemVisibilityChecked():
+                        continue
+                    layer = node.layer()
+                except Exception:
+                    layer = None
+                if layer is not None:
+                    layers.append(layer)
+            if not layers:
+                layers = list(project.mapLayers().values())
         for layer in layers:
             jumlah_kelas = 1
             try:
@@ -582,7 +593,7 @@ class IanTools:
 
     def _tambah_legenda(self, layout, item_peta, x, y, lebar, tinggi,
                         judul="Legenda", bingkai=True, serif=False,
-                        kolom=1, ukuran_font=None):
+                        kolom=1, ukuran_font=None, layer_legenda=None):
         """Legenda otomatis satu kolom, tinggi mengikuti isi.
 
         `tinggi` adalah tinggi maksimum yang boleh dipakai. Font dan
@@ -606,16 +617,32 @@ class IanTools:
         self._panggil_aman(legenda, "setBoxSpace", 1.0)
         self._panggil_aman(legenda, "setColumnSpace", 2.0)
         try:
-            legenda.setAutoUpdateModel(True)
+            # Pilihan layer eksplisit harus bertahan: model legenda
+            # tidak boleh auto-update balik ke semua layer project.
+            legenda.setAutoUpdateModel(layer_legenda is None)
         except Exception:
             pass
         try:
             legenda.setLegendFilterByMapEnabled(False)
         except Exception:
             pass
+        if layer_legenda is not None:
+            # Buang node layer yang tidak dipilih pengguna dari model
+            # legenda saja; layer di peta utama tidak diubah.
+            dipilih = {layer.id() for layer in layer_legenda}
+            try:
+                akar = legenda.model().rootGroup()
+                for layer in QgsProject.instance().mapLayers().values():
+                    if layer.id() in dipilih:
+                        continue
+                    node = akar.findLayer(layer.id())
+                    if node is not None and node.parent() is not None:
+                        node.parent().removeChildNode(node)
+            except Exception:
+                pass
 
         if ukuran_font is None:
-            baris = self._hitung_baris_legenda()
+            baris = self._hitung_baris_legenda(layer_legenda)
             if judul:
                 baris += 1
             # Tinggi baris kira-kira 0,45 mm per pt font + spasi.
@@ -1076,17 +1103,22 @@ class IanTools:
         return max(1, total)
 
     def _kotak_panel(self, layout, x, y, lebar, tinggi, teks="",
-                     ukuran=8):
-        """Kotak berbingkai (panel/placeholder logo) dari label."""
+                     ukuran=8, latar=True):
+        """Kotak berbingkai (panel/placeholder logo) dari label.
+
+        latar=False untuk bingkai bagian yang digambar sesudah isi:
+        hanya garis tepinya, isinya tidak tertutup putih.
+        """
         item = self._label_layout(
             layout, teks, x, y, ukuran=ukuran, lebar=lebar,
             rata_tengah=True, serif=True, tinggi=tinggi,
         )
         item.setFrameEnabled(True)
         self._panggil_aman(item, "setFrameStrokeColor", QColor(0, 0, 0))
-        self._panggil_aman(item, "setBackgroundEnabled", True)
-        self._panggil_aman(
-            item, "setBackgroundColor", QColor(255, 255, 255))
+        self._panggil_aman(item, "setBackgroundEnabled", bool(latar))
+        if latar:
+            self._panggil_aman(
+                item, "setBackgroundColor", QColor(255, 255, 255))
         if teks:
             self._panggil_aman(item, "setVAlign", Qt.AlignVCenter)
             self._panggil_aman(
@@ -1097,7 +1129,8 @@ class IanTools:
         """Panah utara dari SVG tertanam di plugin (icons/).
 
         Tidak lagi bergantung SVG bawaan instalasi QGIS dan tidak
-        jatuh ke teks N/W/E/S: berkas panah_utara.svg ikut di dalam
+        jatuh ke teks U: berkas panah_utara.svg (kompas bintang
+        hitam-putih U/B/T/S) ikut di dalam
         ZIP plugin. Teks hanya darurat bila item gambar tidak ada.
         """
         if QgsLayoutItemPicture is not None:
@@ -1131,7 +1164,7 @@ class IanTools:
                 except Exception:
                     continue
         self._label_layout(
-            layout, "N\n^", x, y, ukuran=11,
+            layout, "U\n^", x, y, ukuran=11,
             lebar=lebar, rata_tengah=True, serif=True, tinggi=tinggi,
         )
         return False
@@ -1238,6 +1271,120 @@ class IanTools:
             catatan.append("grid geografis gagal ditambahkan")
         return ", ".join(catatan)
 
+    def _pilih_layer_legenda(self, project):
+        """Dialog checkbox layer yang masuk legenda.
+
+        Default tercentang = layer yang sedang terlihat di panel
+        Layers. Mengembalikan daftar layer terpilih (boleh kosong),
+        atau None bila pengguna membatalkan.
+        """
+        terlihat = {}
+        urutan = []
+        try:
+            for node in project.layerTreeRoot().findLayers():
+                layer = node.layer()
+                if layer is None or layer.id() in terlihat:
+                    continue
+                try:
+                    terlihat[layer.id()] = bool(
+                        node.itemVisibilityChecked())
+                except Exception:
+                    terlihat[layer.id()] = True
+                urutan.append(layer)
+        except Exception:
+            pass
+        for layer in project.mapLayers().values():
+            if layer.id() not in terlihat:
+                terlihat[layer.id()] = False
+                urutan.append(layer)
+
+        dialog = QDialog(self.iface.mainWindow())
+        dialog.setWindowTitle("IanTools — Layer Legenda")
+        dialog.resize(420, 420)
+        tata = QVBoxLayout(dialog)
+        tata.addWidget(QLabel(
+            "Centang layer yang mau ditampilkan di legenda.\n"
+            "Default: layer yang sedang terlihat. Layer di peta "
+            "tidak diubah."))
+        daftar = QListWidget(dialog)
+        for layer in urutan:
+            item = QListWidgetItem(layer.name(), daftar)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.Checked if terlihat.get(layer.id()) else Qt.Unchecked)
+            item.setData(Qt.UserRole, layer.id())
+        tata.addWidget(daftar)
+        baris_tombol = QHBoxLayout()
+        tombol_semua = QPushButton("Centang semua", dialog)
+        tombol_bersih = QPushButton("Kosongkan", dialog)
+
+        def atur_semua(keadaan):
+            for i in range(daftar.count()):
+                daftar.item(i).setCheckState(keadaan)
+
+        tombol_semua.clicked.connect(
+            lambda: atur_semua(Qt.Checked))
+        tombol_bersih.clicked.connect(
+            lambda: atur_semua(Qt.Unchecked))
+        baris_tombol.addWidget(tombol_semua)
+        baris_tombol.addWidget(tombol_bersih)
+        tata.addLayout(baris_tombol)
+        tombol = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dialog)
+        tombol.accepted.connect(dialog.accept)
+        tombol.rejected.connect(dialog.reject)
+        tata.addWidget(tombol)
+        if dialog.exec_() != QDialog.Accepted:
+            return None
+        per_id = {layer.id(): layer for layer in urutan}
+        return [
+            per_id[daftar.item(i).data(Qt.UserRole)]
+            for i in range(daftar.count())
+            if daftar.item(i).checkState() == Qt.Checked
+        ]
+
+    @staticmethod
+    def _urai_tabel_tonase(teks):
+        """Baris 'Nama | BCM | Tonase' -> daftar 3 kolom teks."""
+        baris = []
+        for mentah in (teks or "").splitlines():
+            if not mentah.strip():
+                continue
+            kolom = [b.strip() for b in mentah.split("|")]
+            while len(kolom) < 3:
+                kolom.append("")
+            baris.append(kolom[:3])
+            if len(baris) >= 6:
+                break
+        return baris
+
+    def _kotak_bagian(self, layout, panel_x, y, panel_lebar, tinggi):
+        """Bingkai satu bagian panel kanan (judul/legenda/dst.)."""
+        return self._kotak_panel(
+            layout, panel_x + 3, y, panel_lebar - 6, tinggi,
+            latar=False)
+
+    def _gambar_tabel_tonase(self, layout, x, y, lebar, baris):
+        """Tabel tonase berkotak: Tertambang | BCM | Tonase."""
+        lebar_kolom = [lebar * 0.36, lebar * 0.32, lebar * 0.32]
+        isi = [["Tertambang", "BCM", "Tonase"]] + list(baris)
+        tinggi_baris = 6.0
+        for r, kolom in enumerate(isi):
+            cx = x
+            for c, nilai in enumerate(kolom):
+                sel = self._kotak_panel(
+                    layout, cx, y + r * tinggi_baris,
+                    lebar_kolom[c], tinggi_baris,
+                    teks=nilai, ukuran=8)
+                # Teks sel hitam (kotak_panel mengabukan teksnya)
+                self._panggil_aman(
+                    sel, "setFontColor", QColor(0, 0, 0))
+                font = sel.font()
+                font.setBold(r == 0 or c == 0)
+                sel.setFont(font)
+                cx += lebar_kolom[c]
+        return tinggi_baris * len(isi)
+
     def buat_layout_formal(self):
         try:
             self._buat_layout_formal()
@@ -1273,20 +1420,42 @@ class IanTools:
         if crs_peta is None or not crs_peta.isValid():
             crs_peta = project.crs()
 
-        # --- Judul multi-baris + footer institusi, bisa diedit ---
+        # --- Jenis peta: judul default menyesuaikan ---
         layer_aktif = self.iface.activeLayer()
+        jenis_peta = [
+            ("Peta Kontur / Topografi", "PETA KONTUR / TOPOGRAFI"),
+            ("Peta Kemajuan Tambang / Sequence",
+             "PETA KEMAJUAN TAMBANG / SEQUENCE"),
+            ("Peta Kelas Lereng", "PETA KELAS LERENG"),
+            ("Peta DAS", "PETA DAERAH ALIRAN SUNGAI (DAS)"),
+            ("Peta Geologi", "PETA GEOLOGI"),
+            ("Umum", "PETA UMUM"),
+        ]
+        pilihan_jenis, ok = QInputDialog.getItem(
+            self.iface.mainWindow(),
+            "IanTools — Layout Peta Formal",
+            "Jenis peta:",
+            [nama for nama, _judul in jenis_peta],
+            0, False,
+        )
+        if not ok:
+            return  # user batal
+        judul_jenis = dict(jenis_peta)[pilihan_jenis]
+        peta_sequence = pilihan_jenis.startswith(
+            "Peta Kemajuan Tambang")
+
+        # --- Layer yang masuk legenda (checkbox, default terlihat) ---
+        layer_legenda = self._pilih_layer_legenda(project)
+        if layer_legenda is None:
+            return  # user batal
+
+        # --- Judul multi-baris, default dari jenis peta ---
         if project.title():
-            judul_awal = project.title()
-        elif layer_aktif is not None:
-            judul_awal = (
-                "PETA {}\nLOKASI / DAERAH\n"
-                "KABUPATEN ... PROVINSI ...".format(
-                    layer_aktif.name().upper())
-            )
+            judul_awal = "{}\n{}".format(judul_jenis, project.title())
         else:
             judul_awal = (
-                "PETA TOPOGRAFI\nLOKASI / DAERAH\n"
-                "KABUPATEN ... PROVINSI ..."
+                "{}\nLOKASI / DAERAH\n"
+                "KABUPATEN ... PROVINSI ...".format(judul_jenis)
             )
         judul, ok = QInputDialog.getMultiLineText(
             self.iface.mainWindow(),
@@ -1298,6 +1467,34 @@ class IanTools:
             return  # user batal
         judul = judul.strip() or judul_awal
 
+        # --- Tabel tonase opsional, isi manual atau kosong ---
+        pilihan_tabel = [
+            "Tanpa tabel tonase",
+            "Isi tabel tonase manual",
+        ]
+        pilihan, ok = QInputDialog.getItem(
+            self.iface.mainWindow(),
+            "IanTools — Layout Peta Formal",
+            "Tabel tonase (cadangan/waste):",
+            pilihan_tabel,
+            1 if peta_sequence else 0, False,
+        )
+        if not ok:
+            return
+        baris_tabel = []
+        if pilihan == pilihan_tabel[1]:
+            teks_tabel, ok = QInputDialog.getMultiLineText(
+                self.iface.mainWindow(),
+                "IanTools — Tabel Tonase",
+                "Satu baris per baris tabel, format:\n"
+                "Nama | BCM | Tonase\n"
+                "(maksimal 6 baris; kosongkan nilai yang belum ada)",
+                "Cadangan |  | \nWaste |  | \nTotal |  | ",
+            )
+            if not ok:
+                return
+            baris_tabel = self._urai_tabel_tonase(teks_tabel)
+
         tahun = datetime.date.today().year
         footer_awal = (
             "MATA KULIAH TEKNIK EKSPLORASI\n"
@@ -1308,7 +1505,7 @@ class IanTools:
         footer, ok = QInputDialog.getMultiLineText(
             self.iface.mainWindow(),
             "IanTools — Layout Peta Formal",
-            "Footer institusi (mata kuliah/prodi/institusi/tahun):",
+            "Informasi / footer (institusi/perusahaan/tahun):",
             footer_awal,
         )
         if not ok or not footer.strip():
@@ -1512,7 +1709,9 @@ class IanTools:
         # sesuai jumlah baris bungkus agar tidak bertumpuk baris
         # berikutnya seperti screenshot Arsan.
         baris_judul = [b for b in judul.splitlines() if b.strip()]
-        y = 13.0
+        y = 11.0
+        bagian_y = y
+        y += 2.0
         ukuran_utama = 16.0
         while ukuran_utama > 11.0:
             baris_visual = self._jumlah_baris_bungkus(
@@ -1547,12 +1746,17 @@ class IanTools:
                 tinggi=tinggi_sisa,
             )
             y += tinggi_sisa
-        y += 3
+        y += 2.0
+        self._kotak_bagian(
+            layout, panel_x, bagian_y, panel_lebar, y - bagian_y)
+        y += 2.0
 
-        # --- Panah utara (SVG tertanam) ---
+        # --- Kotak panah utara kompas U/B/T/S + skala ---
+        bagian_y = y
+        y += 2.0
         self._tambah_panah_utara(
-            layout, panel_x + panel_lebar / 2.0 - 9, y, 18, 16)
-        y += 20  # ruang label skala batang di atas batangnya
+            layout, panel_x + panel_lebar / 2.0 - 12, y, 24, 22)
+        y += 26  # ruang label skala batang di atas batangnya
 
         # --- Skala batang 2 segmen + skala angka ---
         segmen_m = self._angka_bulat_bagus(0.032 * skala)
@@ -1570,9 +1774,14 @@ class IanTools:
             isi_x, y, ukuran=10.5, lebar=isi_lebar,
             rata_tengah=True, serif=True, tinggi=6,
         )
-        y += 10
+        y += 8.0
+        self._kotak_bagian(
+            layout, panel_x, bagian_y, panel_lebar, y - bagian_y)
+        y += 2.0
 
-        # --- Sistem referensi koordinat ---
+        # --- Kotak sistem referensi koordinat ---
+        bagian_y = y
+        y += 2.0
         self._label_layout(
             layout, "SISTEM REFERENSI KOORDINAT",
             isi_x, y, ukuran=12, lebar=isi_lebar, serif=True,
@@ -1589,44 +1798,87 @@ class IanTools:
             layout, teks_referensi, isi_x, y, ukuran=8.5,
             lebar=isi_lebar, serif=True, tinggi=20,
         )
-        y += 24
+        y += 22.0
+        self._kotak_bagian(
+            layout, panel_x, bagian_y, panel_lebar, y - bagian_y)
+        y += 2.0
 
-        # --- Ruang bawah panel dihitung dulu: insert + footer + logo
-        # menempel bawah, legenda memakai sisa ruang di antaranya ---
+        # --- Ruang bawah panel dihitung dulu: tabel opsional +
+        # insert + informasi/footer + logo menempel bawah, legenda
+        # memakai sisa ruang di antaranya ---
         baris_footer = [b for b in footer.splitlines() if b.strip()]
         tinggi_footer = 5.2 * len(baris_footer)
-        tinggi_logo = 18.0
-        logo_y = panel_kiri_y + panel_tinggi - 4 - tinggi_logo
+        tinggi_logo = 16.0
+        logo_y = panel_kiri_y + panel_tinggi - 6 - tinggi_logo
         footer_y = logo_y - 3 - tinggi_footer
-        inset_tinggi = 42.0
-        # Label INSERT (8) + inset + label grid bawah inset (5) + jeda
-        ruang_insert = 8 + inset_tinggi + 7
+        info_y = footer_y - 9.0  # judul INFORMASI + padding kotak
+        inset_tinggi = 38.0
+        # Padding + label INSERT + inset + label grid bawah + jeda
+        ruang_insert = 2 + 8 + inset_tinggi + 7 + 2
+        ruang_tabel = (
+            2 + 8 + 6.0 * (len(baris_tabel) + 1) + 4
+            if baris_tabel else 0.0)
 
-        # --- Legenda otomatis satu kolom, tinggi mengikuti isi ---
+        # --- Kotak legenda: hanya layer pilihan pengguna ---
+        bagian_y = y
+        y += 2.0
         self._label_layout(
             layout, "LEGENDA", isi_x, y, ukuran=12,
             lebar=isi_lebar, serif=True, tinggi=7,
         )
         y += 8
-        legenda_maks = footer_y - ruang_insert - y - 4
-        if legenda_maks < 40.0:
-            # Judul sangat panjang: inset dipendekkan agar legenda
+        legenda_maks = (
+            info_y - ruang_insert - ruang_tabel - y - 4)
+        if legenda_maks < 36.0:
+            # Judul/tabel panjang: inset dipendekkan agar legenda
             # tetap dapat ruang yang layak.
-            inset_tinggi = max(32.0, inset_tinggi - (40.0 - legenda_maks))
-            ruang_insert = 8 + inset_tinggi + 7
-            legenda_maks = footer_y - ruang_insert - y - 4
-        legenda_maks = max(24.0, legenda_maks)
-        legenda = self._tambah_legenda(
-            layout, item_peta, isi_x, y, isi_lebar, legenda_maks,
-            judul="", bingkai=False, serif=True, kolom=1)
-        try:
-            legenda_tinggi = legenda.sizeWithUnits().height()
-        except Exception:
-            legenda_tinggi = legenda_maks
-        y += legenda_tinggi + 4
+            inset_tinggi = max(
+                28.0, inset_tinggi - (36.0 - legenda_maks))
+            ruang_insert = 2 + 8 + inset_tinggi + 7 + 2
+            legenda_maks = (
+                info_y - ruang_insert - ruang_tabel - y - 4)
+        legenda_maks = max(20.0, legenda_maks)
+        if layer_legenda:
+            legenda = self._tambah_legenda(
+                layout, item_peta, isi_x, y, isi_lebar, legenda_maks,
+                judul="", bingkai=False, serif=True, kolom=1,
+                layer_legenda=layer_legenda)
+            try:
+                legenda_tinggi = legenda.sizeWithUnits().height()
+            except Exception:
+                legenda_tinggi = legenda_maks
+        else:
+            self._label_layout(
+                layout, "—", isi_x, y, ukuran=10,
+                lebar=isi_lebar, rata_tengah=True, serif=True,
+                tinggi=6)
+            legenda_tinggi = 6.0
+        y += legenda_tinggi + 2.0
+        self._kotak_bagian(
+            layout, panel_x, bagian_y, panel_lebar, y - bagian_y)
+        y += 2.0
 
-        # --- Insert peta: overview kotak merah, extent jauh lebih
-        # luas seperti contoh (wilayah sekitar lokasi) ---
+        # --- Kotak tabel tonase opsional ---
+        if baris_tabel:
+            bagian_y = y
+            y += 2.0
+            self._label_layout(
+                layout, "TABEL TONASE", isi_x, y, ukuran=12,
+                lebar=isi_lebar, serif=True, tinggi=7,
+            )
+            y += 8
+            y += self._gambar_tabel_tonase(
+                layout, isi_x, y, isi_lebar, baris_tabel)
+            y += 2.0
+            self._kotak_bagian(
+                layout, panel_x, bagian_y, panel_lebar,
+                y - bagian_y)
+            y += 2.0
+
+        # --- Kotak insert peta: overview kotak merah, extent jauh
+        # lebih luas seperti contoh (wilayah sekitar lokasi) ---
+        bagian_y = y
+        y += 2.0
         self._label_layout(
             layout, "INSERT PETA", isi_x, y, ukuran=12,
             lebar=isi_lebar, serif=True, tinggi=7,
@@ -1637,10 +1889,18 @@ class IanTools:
             isi_x + 5, y, isi_lebar - 10, inset_tinggi,
             faktor=8.0, kotak_merah=True, grid_geografis=True)
         y += inset_tinggi + 7  # ruang label grid di bawah insert
+        self._kotak_bagian(
+            layout, panel_x, bagian_y, panel_lebar, y - bagian_y)
 
-        # --- Footer institusi + placeholder logo, menempel bawah
-        # panel seperti contoh ---
-        footer_y = max(y, footer_y)
+        # --- Kotak informasi/footer + placeholder logo, menempel
+        # bawah panel seperti contoh sequence ---
+        info_y = max(y + 2.0, info_y)
+        footer_y = info_y + 9.0
+        logo_y = footer_y + tinggi_footer + 3.0
+        self._label_layout(
+            layout, "INFORMASI", isi_x, info_y + 2.0, ukuran=12,
+            lebar=isi_lebar, serif=True, tinggi=7,
+        )
         self._label_layout(
             layout, "\n".join(baris_footer), isi_x, footer_y,
             ukuran=10.5, lebar=isi_lebar, rata_tengah=True,
@@ -1652,14 +1912,18 @@ class IanTools:
         self._kotak_panel(
             layout, isi_x + lebar_logo + 6, logo_y, lebar_logo,
             tinggi_logo, teks="LOGO")
+        self._kotak_bagian(
+            layout, panel_x, info_y, panel_lebar,
+            logo_y + tinggi_logo + 2.0 - info_y)
 
         manager.addLayout(layout)
         self.iface.openLayoutDesigner(layout)
 
         self._tulis_output(
-            "Layout peta formal '{}' (A3 landscape) dibuat meniru "
-            "template peta topografi dari {} layer.\n"
+            "Layout peta formal '{}' (A3 landscape, {}) dibuat "
+            "dengan panel kanan berkotak per bagian.\n"
             "Judul: {}\n"
+            "Legenda: {} layer pilihan pengguna{}.\n"
             "Extent peta utama dari {} + buffer 10%.\n"
             "Skala 1:{}; zona {}; {}.\n"
             "Insert peta menampilkan layer project yang sama pada "
@@ -1669,8 +1933,11 @@ class IanTools:
             "logo asli di Layout Designer. Cek visual grid DMS, "
             "legenda, dan panah utara sebelum export PDF/gambar."
             .format(
-                nama, len(layers),
-                " / ".join(baris_judul), sumber_extent,
+                nama, pilihan_jenis,
+                " / ".join(baris_judul), len(layer_legenda),
+                ("; tabel tonase {} baris".format(len(baris_tabel))
+                 if baris_tabel else "; tanpa tabel tonase"),
+                sumber_extent,
                 skala_teks, zona_teks, catatan_grid)
         )
 

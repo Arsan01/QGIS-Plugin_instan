@@ -1,18 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">
-  <circle cx="60" cy="62" r="34" fill="none" stroke="#000000" stroke-width="1.6"/>
-  <circle cx="60" cy="62" r="29" fill="none" stroke="#000000" stroke-width="0.7"/>
-  <!-- Bintang kompas 8 arah: panjang N/E/S/W, pendek diagonal -->
-  <polygon points="60,24 66,56 60,62 54,56" fill="#000000"/>
-  <polygon points="60,100 66,68 60,62 54,68" fill="#ffffff" stroke="#000000" stroke-width="1"/>
-  <polygon points="98,62 66,68 60,62 66,56" fill="#000000"/>
-  <polygon points="22,62 54,68 60,62 54,56" fill="#ffffff" stroke="#000000" stroke-width="1"/>
-  <polygon points="83,39 65,57 60,62 63,53" fill="#000000"/>
-  <polygon points="83,85 65,67 60,62 63,71" fill="#ffffff" stroke="#000000" stroke-width="0.8"/>
-  <polygon points="37,85 55,67 60,62 57,71" fill="#000000"/>
-  <polygon points="37,39 55,57 60,62 57,53" fill="#ffffff" stroke="#000000" stroke-width="0.8"/>
-  <circle cx="60" cy="62" r="3" fill="#ffffff" stroke="#000000" stroke-width="1"/>
-  <text x="60" y="16" text-anchor="middle" font-family="Times New Roman, serif" font-size="17" font-weight="bold">N</text>
-  <text x="60" y="117" text-anchor="middle" font-family="Times New Roman, serif" font-size="13">S</text>
-  <text x="110" y="67" text-anchor="middle" font-family="Times New Roman, serif" font-size="13">E</text>
-  <text x="10" y="67" text-anchor="middle" font-family="Times New Roman, serif" font-size="13">W</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="140" height="140" viewBox="0 0 140 140">
+  <!-- Kompas bintang 8 arah hitam-putih: U/B/T/S, diagonal pendek -->
+  <!-- Diagonal (di bawah arah mata angin utama) -->
+  <polygon points="104,36 76,60 70,70 80,64" fill="#000000"/>
+  <polygon points="104,36 80,64 70,70 76,60" fill="#ffffff" stroke="#000000" stroke-width="1"/>
+  <polygon points="104,104 80,76 70,70 76,80" fill="#000000"/>
+  <polygon points="104,104 76,80 70,70 80,76" fill="#ffffff" stroke="#000000" stroke-width="1"/>
+  <polygon points="36,104 64,80 70,70 60,76" fill="#000000"/>
+  <polygon points="36,104 60,76 70,70 64,80" fill="#ffffff" stroke="#000000" stroke-width="1"/>
+  <polygon points="36,36 60,64 70,70 64,60" fill="#000000"/>
+  <polygon points="36,36 64,60 70,70 60,64" fill="#ffffff" stroke="#000000" stroke-width="1"/>
+  <!-- Utara (U): separuh hitam, separuh putih -->
+  <polygon points="70,14 70,70 60,62" fill="#000000"/>
+  <polygon points="70,14 80,62 70,70" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
+  <!-- Selatan (S) -->
+  <polygon points="70,126 70,70 80,78" fill="#000000"/>
+  <polygon points="70,126 60,78 70,70" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
+  <!-- Timur (T) -->
+  <polygon points="126,70 70,70 78,60" fill="#000000"/>
+  <polygon points="126,70 78,80 70,70" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
+  <!-- Barat (B) -->
+  <polygon points="14,70 70,70 62,80" fill="#000000"/>
+  <polygon points="14,70 62,60 70,70" fill="#ffffff" stroke="#000000" stroke-width="1.2"/>
+  <circle cx="70" cy="70" r="5" fill="#ffffff" stroke="#000000" stroke-width="1.6"/>
+  <circle cx="70" cy="70" r="1.8" fill="#000000"/>
+  <text x="70" y="12" text-anchor="middle" font-family="Times New Roman, serif" font-size="16" font-weight="bold">U</text>
+  <text x="70" y="139" text-anchor="middle" font-family="Times New Roman, serif" font-size="15" font-weight="bold">S</text>
+  <text x="135" y="76" text-anchor="middle" font-family="Times New Roman, serif" font-size="15" font-weight="bold">T</text>
+  <text x="6" y="76" text-anchor="middle" font-family="Times New Roman, serif" font-size="15" font-weight="bold">B</text>
 </svg>
