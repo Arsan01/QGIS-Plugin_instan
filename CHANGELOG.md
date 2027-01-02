@@ -1,14 +1,7 @@
 # Changelog
 
 Catatan perubahan per versi. Riwayat git repo ini dibangun dari
-snapshot ZIP asli tiap versi (nama file ZIP tidak selalu sama dengan
-versi di `metadata.txt`): `IanTools.zip` = 0.1, `IanTools_1.0.zip` =
-0.3, `IanTools_1.1.zip` = 0.3.1, `IanTools_1.5.zip` = 0.3.5,
-`IanTools_V1.6.zip` = 1.6.0, `IanTools_v_1.7.zip` = 1.6.2,
-`IanTools_V1.8.zip` = 1.7.0, `IanTools_V1.9.zip` = 1.7.3,
-`IanTools_V.1.91.zip` = 1.8.0. Versi di antaranya (0.3.2–0.3.4,
-0.3.6–0.3.7, 0.4.0, 1.6.1, 1.7.1–1.7.2) hanya tercatat di catatan
-di bawah, tanpa snapshot kode terpisah.
+snapshot ZIP asli tiap versi mulai dri 0.1 - 1.8.0
 
 ## 1.8.2 — English edition
 
