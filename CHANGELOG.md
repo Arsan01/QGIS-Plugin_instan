@@ -10,6 +10,10 @@ versi di `metadata.txt`): `IanTools.zip` = 0.1, `IanTools_1.0.zip` =
 0.3.6–0.3.7, 0.4.0, 1.6.1, 1.7.1–1.7.2) hanya tercatat di catatan
 di bawah, tanpa snapshot kode terpisah.
 
+## 1.8.2 — English edition
+
+Full English edition of 1.8.1, distributed separately as `IanTools_EN.zip`: English interface, metadata, and documentation. The Indonesian edition remains available separately as `IanTools_ID.zip` version 1.8.1. No 1.9.x features are included.
+
 ## 1.8.1
 
 Perbaikan fungsi sayatan A-A' (masukan review Claude): baris dengan

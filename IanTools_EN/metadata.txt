@@ -1,0 +1,16 @@
+[general]
+name=IanTools
+qgisMinimumVersion=3.0
+description=Mining map tools: formal A3 layouts, UTM zone lookup, contours and Van Zuidam slope classes, watershed analysis, A-A' borehole sections, basic geostatistics, and Copernicus GLO-30 DEM download.
+about=IanTools is a QGIS plugin for repetitive mining mapping work. It provides active-layer information, zoom and GeoPackage export, simple and formal A3 map layouts with a boxed right panel, UTM zone lookup, major/minor contours with Van Zuidam slope classes, watershed analysis clipped to a canvas or vector-layer extent, A-A' borehole correlation sections, basic geostatistics, and Copernicus GLO-30 DEM download for the active layer extent. Preliminary screening only; it does not replace engineering judgement.
+version=1.8.2
+author=Muhammad Sanjaya Ardy Wibowo & Jung Lee-an
+email=
+homepage=https://github.com/Arsan01/QGIS-Plugin_instan
+tracker=https://github.com/Arsan01/QGIS-Plugin_instan/issues
+repository=https://github.com/Arsan01/QGIS-Plugin_instan
+category=Vector
+icon=icon.png
+experimental=False
+deprecated=False
+tags=mine,mining,geology,layout,export,utm,contour,watershed,borehole,section,geostatistics,dem,copernicus
